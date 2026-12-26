@@ -21,7 +21,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::pack::{load, Error, RAMP};
+use crate::pack::{load, Error, RAMP10, RAMP16};
 
 fn log_line(msg: &str) {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -37,7 +37,15 @@ fn log_line(msg: &str) {
 const SHADER: &str = r#"
 Texture2D<uint>  cells : register(t0);
 Texture2D<float> atlas : register(t1);
-cbuffer C : register(b0) { uint2 cell; uint2 grid; float3 color; float _pad; float2 screen; float2 _pad2; };
+cbuffer C : register(b0) {
+    uint2 cell;       // high-res glyph dimensions in atlas
+    uint2 grid;
+    float3 color;
+    uint color_mode;  // 0 = monochrome tint, 1 = per-cell RGB
+    float2 screen;
+    float max_ramp;
+    float _pad;
+};
 
 float4 vs(uint id : SV_VertexID) : SV_Position {
     return float4(float2((id << 1) & 2, id & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
@@ -45,43 +53,81 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 
 float heightAt(int2 c) {
     int2 cc = clamp(c, int2(0, 0), int2(grid) - 1);
-    return float(cells.Load(int3(cc, 0))) / 9.0;
+    uint ch = cells.Load(int3(cc, 0)) & 0xF;
+    return float(ch) / max_ramp;
+}
+
+float3 unpackColor(uint raw) {
+    float3 rgb = float3(
+        float((raw >> 4) & 0xF),
+        float((raw >> 8) & 0xF),
+        float((raw >> 12) & 0xF)
+    ) / 15.0;
+    float luma = dot(rgb, float3(0.299, 0.587, 0.114));
+    return saturate(lerp(float3(luma, luma, luma), rgb, 1.22));
+}
+
+float sampleBilinear(uint ch, float2 f) {
+    float2 pos = clamp(f, 0.0, 0.999) * float2(cell - 1);
+    uint2 p0 = uint2(floor(pos));
+    uint2 p1 = min(p0 + 1, cell - 1);
+    float2 w = frac(pos);
+    int xOff = int(ch * cell.x);
+    float a00 = atlas.Load(int3(xOff + int(p0.x), int(p0.y), 0));
+    float a10 = atlas.Load(int3(xOff + int(p1.x), int(p0.y), 0));
+    float a01 = atlas.Load(int3(xOff + int(p0.x), int(p1.y), 0));
+    float a11 = atlas.Load(int3(xOff + int(p1.x), int(p1.y), 0));
+    return lerp(lerp(a00, a10, w.x), lerp(a01, a11, w.x), w.y);
+}
+
+// 4-tap supersampled glyph read for crisp 4K/8K/16K+ grids.
+float sampleGlyph(uint ch, float2 f) {
+    float2 d = float2(0.18, 0.18);
+    return 0.25 * (
+        sampleBilinear(ch, f + float2(-d.x, -d.y)) +
+        sampleBilinear(ch, f + float2( d.x, -d.y)) +
+        sampleBilinear(ch, f + float2(-d.x,  d.y)) +
+        sampleBilinear(ch, f + float2( d.x,  d.y))
+    );
 }
 
 float4 ps(float4 p : SV_Position) : SV_Target {
-    // Proportional UV-to-grid mapping fills the entire screen evenly with no stretched edges.
     float2 g = (p.xy / screen) * float2(grid);
     int2 c = clamp(int2(g), int2(0, 0), int2(grid) - 1);
     float2 f = frac(g);
 
-    uint ch = cells.Load(int3(c, 0));
-    float h = float(ch) / 9.0;
+    uint raw = cells.Load(int3(c, 0));
+    uint ch = raw & 0xF;
+    float h = float(ch) / max_ramp;
 
     // 3D surface normal from neighboring cell luminance.
     float hL = heightAt(c + int2(-1, 0));
     float hR = heightAt(c + int2(1, 0));
     float hU = heightAt(c + int2(0, -1));
     float hD = heightAt(c + int2(0, 1));
-    float3 normal = normalize(float3((hL - hR) * 2.6, (hU - hD) * 2.6, 0.55));
-    float3 lightDir = normalize(float3(-0.45, -0.55, 0.70));
-    float3 halfVec = normalize(lightDir + float3(0.0, 0.0, 1.0));
-    float diff = saturate(dot(normal, lightDir));
-    float spec = pow(saturate(dot(normal, halfVec)), 14.0) * h;
+    float3 normal = normalize(float3((hL - hR) * 2.4, (hU - hD) * 2.4, 0.62));
 
-    float edgeDist = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-    float bevel = smoothstep(0.0, 0.25, edgeDist);
-    float shade = (0.30 + 0.85 * diff) * (0.45 + 0.55 * h);
+    float3 keyDir = normalize(float3(-0.40, -0.50, 0.77));
+    float3 halfVec = normalize(keyDir + float3(0.0, 0.0, 1.0));
+    float diff = saturate(dot(normal, keyDir));
+    float spec = pow(saturate(dot(normal, halfVec)), 18.0) * h;
 
-    uint lx = min(uint(f.x * float(cell.x)), cell.x - 1);
-    uint ly = min(uint(f.y * float(cell.y)), cell.y - 1);
-    float a = atlas.Load(int3(ch * cell.x + lx, ly, 0));
+    float a = sampleGlyph(ch, f);
+    a = smoothstep(0.06, 0.85, a);
 
-    float glow = h * h * 0.14 * bevel * (0.5 + 0.5 * diff);
-    float3 baseCol = lerp(color, float3(1.0, 1.0, 1.0), spec * 0.65);
-    float3 rgb = baseCol * (a * shade * 1.15 + spec * a * 0.75) + color * glow;
+    // At 8K/16K/32K densities, cells are tiny on screen; add adaptive micro-fill
+    // so ultra-dense grids stay bright and photorealistic without losing ASCII texture.
+    float cellPx = screen.x / float(grid.x);
+    float micro = saturate(1.0 - (cellPx - 1.5) / 4.5);
+    float fill = lerp(0.08, 0.52, micro) * (0.35 + 0.65 * h);
 
-    float scan = 0.90 + 0.10 * sin(p.y * 3.14159);
-    return float4(rgb * scan, 1.0);
+    float3 baseCol = color_mode == 1 ? unpackColor(raw) : color;
+    float3 cleanCol = pow(max(baseCol, 0.0001), 0.90);
+
+    float shade = 0.62 + 0.58 * diff;
+    float3 litCol = lerp(cleanCol, float3(1.0, 1.0, 1.0), spec * 0.40);
+    float3 rgb = litCol * (a * shade * 1.15 + spec * a * 0.45) + cleanCol * fill;
+    return float4(saturate(rgb), 1.0);
 }
 "#;
 
@@ -260,8 +306,8 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
 }
 
 /// Renders the character ramp once into a grayscale strip using GDI.
-unsafe fn glyph_atlas(cw: i32, ch: i32) -> Result<Vec<u8>, Error> {
-    let width = cw * RAMP.len() as i32;
+unsafe fn glyph_atlas(cw: i32, ch: i32, ramp: &str) -> Result<Vec<u8>, Error> {
+    let width = cw * ramp.len() as i32;
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -282,7 +328,7 @@ unsafe fn glyph_atlas(cw: i32, ch: i32) -> Result<Vec<u8>, Error> {
         cw,
         0,
         0,
-        400,
+        600,
         0,
         0,
         0,
@@ -296,7 +342,7 @@ unsafe fn glyph_atlas(cw: i32, ch: i32) -> Result<Vec<u8>, Error> {
     let old_font = SelectObject(dc, font.into());
     SetTextColor(dc, COLORREF(0x00FF_FFFF));
     SetBkMode(dc, TRANSPARENT);
-    for (i, c) in RAMP.encode_utf16().enumerate() {
+    for (i, c) in ramp.encode_utf16().enumerate() {
         let _ = TextOutW(dc, i as i32 * cw, 0, &[c]);
     }
     let _ = GdiFlush();
@@ -314,6 +360,7 @@ unsafe fn texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    pitch: u32,
     format: DXGI_FORMAT,
     data: &[u8],
 ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), Error> {
@@ -330,7 +377,7 @@ unsafe fn texture(
     };
     let init = D3D11_SUBRESOURCE_DATA {
         pSysMem: data.as_ptr().cast(),
-        SysMemPitch: width,
+        SysMemPitch: pitch,
         SysMemSlicePitch: 0,
     };
     let mut tex = None;
@@ -410,17 +457,17 @@ impl Drop for PlayHandle {
 pub fn play(path: &str) -> Result<(), Error> {
     let movie = load(path)?;
     let stop = Arc::new(AtomicBool::new(false));
-    unsafe { run(movie, [0.0, 1.0, 0.4], &stop, None) }
+    unsafe { run(movie, None, &stop, None) }
 }
 
-pub fn spawn(path: String, color: [f32; 3]) -> Result<PlayHandle, String> {
+pub fn spawn(path: String, color_override: Option<[f32; 3]>) -> Result<PlayHandle, String> {
     let movie = load(&path).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let thread = std::thread::spawn(move || {
         let mut ready = Some(tx);
-        if let Err(e) = unsafe { run(movie, color, &stop_clone, ready.as_mut()) } {
+        if let Err(e) = unsafe { run(movie, color_override, &stop_clone, ready.as_mut()) } {
             log_line(&format!("d3d11 run error: {e}"));
             if let Some(tx) = ready.take() {
                 let _ = tx.send(Err(e.to_string()));
@@ -445,14 +492,15 @@ struct Constants {
     cell: [u32; 2],
     grid: [u32; 2],
     color: [f32; 3],
-    _pad: f32,
+    color_mode: u32,
     screen: [f32; 2],
-    _pad2: [f32; 2],
+    max_ramp: f32,
+    _pad: f32,
 }
 
 unsafe fn run(
     movie: crate::pack::Movie,
-    color: [f32; 3],
+    color_override: Option<[f32; 3]>,
     stop: &AtomicBool,
     mut ready: Option<&mut std::sync::mpsc::SyncSender<Result<(), String>>>,
 ) -> Result<(), Error> {
@@ -506,24 +554,41 @@ unsafe fn run(
     let mut ps = None;
     device.CreatePixelShader(&compile(s!("ps"), s!("ps_4_0"))?, None, Some(&mut ps))?;
 
-    let mut screen = vec![0u8; (cols * rows) as usize];
-    let (cell_tex, cell_view) = texture(&device, cols, rows, DXGI_FORMAT_R8_UINT, &screen)?;
-    let atlas = glyph_atlas(cw as i32, ch as i32)?;
+    let ramp = if movie.is_color { RAMP16 } else { RAMP10 };
+    let color_mode = if movie.is_color && color_override.is_none() { 1 } else { 0 };
+    let color = color_override.unwrap_or([0.0, 1.0, 0.4]);
+
+    let mut screen = vec![0u16; (cols * rows) as usize];
+    let screen_bytes = std::slice::from_raw_parts(screen.as_ptr().cast::<u8>(), screen.len() * 2);
+    let (cell_tex, cell_view) = texture(
+        &device,
+        cols,
+        rows,
+        cols * 2,
+        DXGI_FORMAT_R16_UINT,
+        screen_bytes,
+    )?;
+    let atlas_cw = (cw * 3).max(24);
+    let atlas_ch = (ch * 3).max(48);
+    let atlas = glyph_atlas(atlas_cw as i32, atlas_ch as i32, ramp)?;
+    let atlas_w = atlas_cw * ramp.len() as u32;
     let (_atlas_tex, atlas_view) = texture(
         &device,
-        cw * RAMP.len() as u32,
-        ch,
+        atlas_w,
+        atlas_ch,
+        atlas_w,
         DXGI_FORMAT_R8_UNORM,
         &atlas,
     )?;
 
     let constants = Constants {
-        cell: [cw, ch],
+        cell: [atlas_cw, atlas_ch],
         grid: [cols, rows],
         color,
-        _pad: 0.0,
+        color_mode,
         screen: [width as f32, height as f32],
-        _pad2: [0.0, 0.0],
+        max_ramp: (ramp.len() - 1) as f32,
+        _pad: 0.0,
     };
     let buffer_desc = D3D11_BUFFER_DESC {
         ByteWidth: size_of::<Constants>() as u32,
@@ -584,19 +649,26 @@ unsafe fn run(
             if index == 0 {
                 screen.fill(0); // first delta is against a blank frame
             }
-            let delta = lz4_flex::decompress(&movie.frames[index], screen.len())?;
-            if delta.len() != screen.len() {
+            let expected = if movie.is_color { screen.len() * 2 } else { screen.len() };
+            let delta = lz4_flex::decompress(&movie.frames[index], expected)?;
+            if delta.len() != expected {
                 return Err("corrupt frame".into());
             }
             let changed = first_frame || delta.iter().any(|&d| d != 0);
-            for (cell, d) in screen.iter_mut().zip(&delta) {
-                *cell ^= d;
+            if movie.is_color {
+                for (cell, pair) in screen.iter_mut().zip(delta.chunks_exact(2)) {
+                    *cell ^= u16::from_le_bytes([pair[0], pair[1]]);
+                }
+            } else {
+                for (cell, &d) in screen.iter_mut().zip(&delta) {
+                    *cell ^= d as u16;
+                }
             }
             index = (index + 1) % movie.frames.len();
 
             // Unchanged frames cost nothing on the GPU.
             if changed {
-                ctx.UpdateSubresource(&cell_tex, 0, None, screen.as_ptr().cast(), cols, 0);
+                ctx.UpdateSubresource(&cell_tex, 0, None, screen.as_ptr().cast(), cols * 2, 0);
                 ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
                 ctx.Draw(3, 0);
                 swap.Present(0, DXGI_PRESENT(0)).ok()?;

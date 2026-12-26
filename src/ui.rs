@@ -30,18 +30,22 @@ const ID_STATUS: isize = 105;
 
 const WM_PACK_DONE: u32 = WM_APP + 1;
 
-const PRESETS: [(&str, u16, u16, u16); 4] = [
+const PRESETS: [(&str, u16, u16, u16); 7] = [
+    ("Ultra Crisp 4K-Like (320x90 @ 20 fps)", 320, 90, 20),
+    ("8K-Like Detail (480x135 @ 24 fps)", 480, 135, 24),
+    ("16K-Like Ultra (640x180 @ 24 fps)", 640, 180, 24),
+    ("32K-Like Extreme (960x270 @ 24 fps)", 960, 270, 24),
     ("Balanced (240x67 @ 15 fps)", 240, 67, 15),
-    ("High Detail (320x90 @ 20 fps)", 320, 90, 20),
     ("Smooth Motion (240x67 @ 30 fps)", 240, 67, 30),
     ("Low CPU (160x45 @ 12 fps)", 160, 45, 12),
 ];
 
-const COLORS: [(&str, [f32; 3]); 4] = [
-    ("Matrix Green", [0.0, 1.0, 0.4]),
-    ("Amber", [1.0, 0.72, 0.0]),
-    ("Cyan", [0.0, 0.9, 1.0]),
-    ("Classic White", [0.95, 0.95, 0.95]),
+const COLORS: [(&str, Option<[f32; 3]>); 5] = [
+    ("Original Video Colors (3D)", None),
+    ("Matrix Green", Some([0.0, 1.0, 0.4])),
+    ("Amber", Some([1.0, 0.72, 0.0])),
+    ("Cyan", Some([0.0, 0.9, 1.0])),
+    ("Classic White", Some([0.95, 0.95, 0.95])),
 ];
 
 struct AppState {
@@ -319,7 +323,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             95,
             78,
             325,
-            140,
+            210,
             ID_PRESET,
         );
         set_font(state.preset_combo, state.font_body);
