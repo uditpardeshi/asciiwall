@@ -1,0 +1,54 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod pack;
+#[cfg(windows)]
+mod play;
+#[cfg(windows)]
+mod ui;
+
+const USAGE: &str = "usage:
+  asciiwall                                        (open UI popup on Windows)
+  asciiwall pack <video> <out.asc> [cols rows fps] (needs ffmpeg on PATH)
+  asciiwall play <file.asc>";
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    #[cfg(windows)]
+    if args.is_empty() {
+        if let Err(e) = ui::run_popup() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(windows)]
+    attach_parent_console();
+
+    let result = match args.as_slice() {
+        ["pack", input, output] => pack::pack(input, output, 240, 67, 15),
+        ["pack", input, output, c, r, f] => match (c.parse(), r.parse(), f.parse()) {
+            (Ok(c), Ok(r), Ok(f)) if c > 0 && r > 0 && f > 0 => {
+                pack::pack(input, output, c, r, f)
+            }
+            _ => Err(USAGE.into()),
+        },
+        #[cfg(windows)]
+        ["play", file] => play::play(file),
+        _ => Err(USAGE.into()),
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
