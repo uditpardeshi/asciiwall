@@ -1,5 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod config;
+#[cfg(windows)]
+mod direct;
 mod pack;
 #[cfg(windows)]
 mod play;
@@ -7,7 +11,8 @@ mod play;
 mod ui;
 
 const USAGE: &str = "usage:
-  asciiwall                                        (open UI popup on Windows)
+  asciiwall                                        (open UI on Windows)
+  asciiwall --autostart                            (start hidden in tray and restore last wallpaper)
   asciiwall pack <video> <out.asc> [cols rows fps] (needs ffmpeg on PATH)
   asciiwall play <file.asc>";
 
@@ -24,19 +29,29 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     #[cfg(windows)]
-    if args.is_empty() {
-        if let Err(e) = ui::run_popup() {
-            eprintln!("{e}");
-            std::process::exit(1);
+    match args.as_slice() {
+        [] => {
+            if let Err(e) = ui::run_app(false) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        ["--autostart"] => {
+            if let Err(e) = ui::run_app(true) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
     }
 
     #[cfg(windows)]
     attach_parent_console();
 
     let result = match args.as_slice() {
-        ["pack", input, output] => pack::pack(input, output, 240, 67, 15),
+        ["pack", input, output] => pack::pack(input, output, 320, 90, 20),
         ["pack", input, output, c, r, f] => match (c.parse(), r.parse(), f.parse()) {
             (Ok(c), Ok(r), Ok(f)) if c > 0 && r > 0 && f > 0 => {
                 pack::pack(input, output, c, r, f)
@@ -45,6 +60,8 @@ fn main() {
         },
         #[cfg(windows)]
         ["play", file] => play::play(file),
+        #[cfg(windows)]
+        ["play-direct", file] => direct::play(file),
         _ => Err(USAGE.into()),
     };
     if let Err(e) = result {

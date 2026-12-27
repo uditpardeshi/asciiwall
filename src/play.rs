@@ -1,4 +1,6 @@
-//! Draws the movie behind the desktop icons with one D3D11 draw call per frame.
+//! Draws the ASCII movie behind the desktop icons with one D3D11 draw call per frame,
+//! streaming frames from disk and recovering automatically from Explorer restarts, sleep,
+//! and resolution changes.
 
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -18,12 +20,24 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, SetProcessWorkingSetSize, SetThreadPriority,
+    THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::pack::{load, Error, RAMP10, RAMP16};
+use crate::pack::{AscStream, Error, EDGE4, RAMP10, RAMP16};
 
-fn log_line(msg: &str) {
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+pub fn log_line(msg: &str) {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -34,17 +48,33 @@ fn log_line(msg: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PausePolicy {
+    pub on_battery: bool,
+    pub on_fullscreen: bool,
+}
+
+impl Default for PausePolicy {
+    fn default() -> Self {
+        Self {
+            on_battery: true,
+            on_fullscreen: true,
+        }
+    }
+}
+
 const SHADER: &str = r#"
 Texture2D<uint>  cells : register(t0);
 Texture2D<float> atlas : register(t1);
 cbuffer C : register(b0) {
-    uint2 cell;       // high-res glyph dimensions in atlas
+    uint2 cell;
     uint2 grid;
     float3 color;
-    uint color_mode;  // 0 = monochrome tint, 1 = per-cell RGB
+    uint color_mode;
     float2 screen;
     float max_ramp;
     float _pad;
+    float4 sel_rect;
 };
 
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -80,7 +110,6 @@ float sampleBilinear(uint ch, float2 f) {
     return lerp(lerp(a00, a10, w.x), lerp(a01, a11, w.x), w.y);
 }
 
-// 4-tap supersampled glyph read for crisp 4K/8K/16K+ grids.
 float sampleGlyph(uint ch, float2 f) {
     float2 d = float2(0.18, 0.18);
     return 0.25 * (
@@ -100,48 +129,88 @@ float4 ps(float4 p : SV_Position) : SV_Target {
     uint ch = raw & 0xF;
     float h = float(ch) / max_ramp;
 
-    // 3D surface normal from neighboring cell luminance.
-    float hL = heightAt(c + int2(-1, 0));
-    float hR = heightAt(c + int2(1, 0));
-    float hU = heightAt(c + int2(0, -1));
-    float hD = heightAt(c + int2(0, 1));
-    float3 normal = normalize(float3((hL - hR) * 2.4, (hU - hD) * 2.4, 0.62));
+    // 8-neighbor Sobel edge detection for dynamic directional ASCII (| - / \).
+    float hL  = heightAt(c + int2(-1,  0));
+    float hR  = heightAt(c + int2( 1,  0));
+    float hU  = heightAt(c + int2( 0, -1));
+    float hD  = heightAt(c + int2( 0,  1));
+    float hUL = heightAt(c + int2(-1, -1));
+    float hUR = heightAt(c + int2( 1, -1));
+    float hDL = heightAt(c + int2(-1,  1));
+    float hDR = heightAt(c + int2( 1,  1));
+
+    float gx = (hUR + 2.0 * hR + hDR) - (hUL + 2.0 * hL + hDL);
+    float gy = (hDL + 2.0 * hD + hDR) - (hUL + 2.0 * hU + hUR);
+    float edgeMag = length(float2(gx, gy));
+
+    // Dynamically switch to directional contour glyphs on sharp edges (ASC2 has 16..19).
+    uint glyph = ch;
+    if (max_ramp > 10.0 && edgeMag > 0.34 && h > 0.08) {
+        // Edge tangent is perpendicular to gradient (gx, gy): (-gy, gx)
+        float ax = abs(gy);
+        float ay = abs(gx);
+        if (ay > ax * 2.2) {
+            glyph = 16; // '|' vertical contour
+        } else if (ax > ay * 2.2) {
+            glyph = 17; // '-' horizontal contour
+        } else if (gx * gy > 0.0) {
+            glyph = 18; // '/' diagonal contour
+        } else {
+            glyph = 19; // '\' diagonal contour
+        }
+    }
+
+    // 3D surface normal + unsharp micro-contrast.
+    float3 normal = normalize(float3((hL - hR) * 2.4, (hU - hD) * 2.4, 0.58));
+    float avgN = 0.25 * (hL + hR + hU + hD);
+    float hSharp = saturate(h + (h - avgN) * 0.40);
 
     float3 keyDir = normalize(float3(-0.40, -0.50, 0.77));
     float3 halfVec = normalize(keyDir + float3(0.0, 0.0, 1.0));
     float diff = saturate(dot(normal, keyDir));
-    float spec = pow(saturate(dot(normal, halfVec)), 18.0) * h;
+    float spec = pow(saturate(dot(normal, halfVec)), 18.0) * hSharp;
 
-    float a = sampleGlyph(ch, f);
-    a = smoothstep(0.06, 0.85, a);
+    float a = sampleGlyph(glyph, f);
+    a = smoothstep(0.05, 0.82, a);
 
-    // At 8K/16K/32K densities, cells are tiny on screen; add adaptive micro-fill
-    // so ultra-dense grids stay bright and photorealistic without losing ASCII texture.
     float cellPx = screen.x / float(grid.x);
     float micro = saturate(1.0 - (cellPx - 1.5) / 4.5);
-    float fill = lerp(0.08, 0.52, micro) * (0.35 + 0.65 * h);
+    float fill = lerp(0.08, 0.52, micro) * (0.35 + 0.65 * hSharp);
 
     float3 baseCol = color_mode == 1 ? unpackColor(raw) : color;
-    float3 cleanCol = pow(max(baseCol, 0.0001), 0.90);
+    float3 cleanCol = pow(max(baseCol, 0.0001), 0.88);
 
-    float shade = 0.62 + 0.58 * diff;
-    float3 litCol = lerp(cleanCol, float3(1.0, 1.0, 1.0), spec * 0.40);
-    float3 rgb = litCol * (a * shade * 1.15 + spec * a * 0.45) + cleanCol * fill;
+    float shade = 0.64 + 0.60 * diff;
+    float3 litCol = lerp(cleanCol, float3(1.0, 1.0, 1.0), spec * 0.42);
+    float3 rgb = litCol * (a * shade * 1.18 + spec * a * 0.48) + cleanCol * fill;
+
+    // Translucent blue desktop drag-selection box (when active).
+    if (sel_rect.z > sel_rect.x && sel_rect.w > sel_rect.y) {
+        if (p.x >= sel_rect.x && p.x <= sel_rect.z && p.y >= sel_rect.y && p.y <= sel_rect.w) {
+            bool border = (p.x < sel_rect.x + 1.5 || p.x > sel_rect.z - 1.5 ||
+                           p.y < sel_rect.y + 1.5 || p.y > sel_rect.w - 1.5);
+            float3 selFill = float3(0.04, 0.52, 1.0);
+            float3 selBorder = float3(0.25, 0.65, 1.0);
+            rgb = border ? lerp(rgb, selBorder, 0.90) : lerp(rgb, selFill, 0.24);
+        }
+    }
     return float4(saturate(rgb), 1.0);
 }
 "#;
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if m == WM_DESTROY {
-        PostQuitMessage(0);
-        return LRESULT(0);
+    match m {
+        WM_NCHITTEST => LRESULT(-1), // HTTRANSPARENT: pass mouse/selection through
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w, l),
     }
-    DefWindowProcW(h, m, w, l)
 }
 
 unsafe extern "system" fn find_icons(top: HWND, out: LPARAM) -> BOOL {
     if FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None).is_ok() {
-        // Classic layout: the wallpaper WorkerW is the next sibling.
         if let Ok(worker) = FindWindowExW(None, Some(top), w!("WorkerW"), None) {
             *(out.0 as *mut HWND) = worker;
         }
@@ -174,11 +243,17 @@ unsafe extern "system" fn find_desktop_cover(top: HWND, out: LPARAM) -> BOOL {
     true.into()
 }
 
-/// Keeps a top-level overlay window immediately above `cover` (and below normal apps/dock).
-unsafe fn place_above_cover(hwnd: HWND, cover: HWND, width: i32, height: i32) {
+pub unsafe fn has_desktop_cover() -> bool {
+    let mut cover = HWND::default();
+    let _ = EnumWindows(Some(find_desktop_cover), LPARAM(&mut cover as *mut _ as isize));
+    !cover.is_invalid()
+}
+
+/// Keeps the overlay window immediately above `cover` (and below normal apps/dock).
+pub unsafe fn place_above_cover(hwnd: HWND, cover: HWND, width: i32, height: i32) {
     let prev = GetWindow(cover, GW_HWNDPREV).unwrap_or(HWND_BOTTOM);
     if prev == hwnd {
-        return; // already directly above cover
+        return;
     }
     let insert_after = if prev.is_invalid() { HWND_BOTTOM } else { prev };
     let _ = SetWindowPos(
@@ -193,8 +268,8 @@ unsafe fn place_above_cover(hwnd: HWND, cover: HWND, width: i32, height: i32) {
 }
 
 /// Creates a window between the static wallpaper and the desktop icons.
-/// Returns (hwnd, optional_desktop_cover_hwnd).
-unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>), Error> {
+/// Returns `(hwnd, optional_desktop_cover_hwnd)`.
+pub unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>), Error> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = WNDCLASSW {
         lpfnWndProc: Some(wndproc),
@@ -204,11 +279,11 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
     };
     RegisterClassW(&class);
 
-    // If a custom shell/taskbar (e.g. rustyfiles GPUI::Window) covers Progman with
-    // a fullscreen static wallpaper backdrop, sit directly above it (still below apps/dock).
     let mut cover = HWND::default();
     let _ = EnumWindows(Some(find_desktop_cover), LPARAM(&mut cover as *mut _ as isize));
     if !cover.is_invalid() {
+        // Owned WS_POPUP directly above GPUI::Window so GPUI's DXGI swapchain
+        // cannot cover it, while staying below normal apps/dock and click-through.
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
             w!("asciiwall"),
@@ -218,7 +293,7 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
             0,
             width,
             height,
-            None,
+            Some(cover),
             None,
             Some(instance),
             None,
@@ -226,19 +301,15 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
         place_above_cover(hwnd, cover, width, height);
         log_line(&format!(
-            "d3d11 desktop_window (above custom taskbar cover={:?}): hwnd={:?} size={}x{}",
+            "desktop_window (above cover={:?}): hwnd={:?} size={}x{}",
             cover.0, hwnd.0, width, height
         ));
         return Ok((hwnd, Some(cover)));
     }
 
     let progman = FindWindowW(w!("Progman"), None)?;
-    // Undocumented: asks Explorer to split the desktop into layers.
     let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(0xD), LPARAM(1), SMTO_NORMAL, 1000, None);
 
-    // Windows 11 24H2+: icons and WorkerW are children of Progman.
-    // Attach as a layered child of Progman's WorkerW so WorkerW can never cover it,
-    // while keeping desktop icons (SHELLDLL_DefView) above it.
     let icons = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).ok();
     let child_worker = FindWindowExW(Some(progman), None, w!("WorkerW"), None).ok();
     let (parent, use_layered) = match (icons, child_worker) {
@@ -248,7 +319,15 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
             let mut worker = HWND::default();
             let _ = EnumWindows(Some(find_icons), LPARAM(&mut worker as *mut _ as isize));
             if worker.is_invalid() {
-                let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, None);
+                let _ = SendMessageTimeoutW(
+                    progman,
+                    0x052C,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL,
+                    1000,
+                    None,
+                );
                 let _ = EnumWindows(Some(find_icons), LPARAM(&mut worker as *mut _ as isize));
             }
             if worker.is_invalid() {
@@ -258,7 +337,6 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
         }
     };
 
-    // Primary monitor, converted to the parent's coordinates.
     let mut origin = [POINT { x: 0, y: 0 }];
     MapWindowPoints(None, Some(parent), &mut origin);
 
@@ -291,11 +369,9 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     )?;
 
-    let prog_ex = GetWindowLongPtrW(progman, GWL_EXSTYLE);
     log_line(&format!(
-        "d3d11 desktop_window: progman={:?} (ex=0x{:x}) icons={:?} parent={:?} hwnd={:?} size={}x{}",
+        "desktop_window: progman={:?} icons={:?} parent={:?} hwnd={:?} size={}x{}",
         progman.0,
-        prog_ex,
         icons.map(|h| h.0),
         parent.0,
         hwnd.0,
@@ -305,14 +381,13 @@ unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>)
     Ok((hwnd, None))
 }
 
-/// Renders the character ramp once into a grayscale strip using GDI.
 unsafe fn glyph_atlas(cw: i32, ch: i32, ramp: &str) -> Result<Vec<u8>, Error> {
     let width = cw * ramp.len() as i32;
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width,
-            biHeight: -ch, // top-down
+            biHeight: -ch,
             biPlanes: 1,
             biBitCount: 32,
             ..Default::default()
@@ -408,19 +483,132 @@ unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, Error> {
         .to_vec())
 }
 
-/// True when the desktop is likely hidden behind a maximized/fullscreen window.
-unsafe fn should_pause() -> bool {
-    let fg = GetForegroundWindow();
-    if fg.is_invalid() {
+pub struct SelectionTracker {
+    was_down: bool,
+    dragging: bool,
+    start: POINT,
+    current: POINT,
+}
+
+impl SelectionTracker {
+    pub fn new() -> Self {
+        Self {
+            was_down: false,
+            dragging: false,
+            start: POINT::default(),
+            current: POINT::default(),
+        }
+    }
+
+    unsafe fn is_desktop_point(pt: POINT, cover: Option<HWND>, own_hwnd: HWND) -> bool {
+        let hit = WindowFromPoint(pt);
+        if hit.is_invalid() {
+            return false;
+        }
+        if hit == own_hwnd || cover.is_some_and(|c| hit == c) {
+            return true;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let mut name = [0u16; 64];
+        for h in [hit, root] {
+            if h.is_invalid() {
+                continue;
+            }
+            let len = GetClassNameW(h, &mut name) as usize;
+            let cls = String::from_utf16_lossy(&name[..len]);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
+            ) {
+                return true;
+            }
+            if cover.is_some_and(|c| h == c) {
+                return true;
+            }
+        }
+        false
+    }
+
+    unsafe fn native_selection_visible(cover: Option<HWND>) -> bool {
+        if cover.is_some() {
+            return false;
+        }
+        if let Ok(prog) = FindWindowW(w!("Progman"), None) {
+            if let Ok(defv) = FindWindowExW(Some(prog), None, w!("SHELLDLL_DefView"), None) {
+                if let Ok(lv) = FindWindowExW(Some(defv), None, w!("SysListView32"), None) {
+                    return IsWindowVisible(lv).as_bool();
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `(sel_rect, changed_this_tick, is_dragging)`.
+    pub unsafe fn update(&mut self, cover: Option<HWND>, own_hwnd: HWND) -> ([f32; 4], bool, bool) {
+        let down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let mut changed = false;
+
+        if down && !self.was_down {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok()
+                && !Self::native_selection_visible(cover)
+                && Self::is_desktop_point(pt, cover, own_hwnd)
+            {
+                self.dragging = true;
+                self.start = pt;
+                self.current = pt;
+            }
+        } else if down && self.dragging {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() && (pt.x != self.current.x || pt.y != self.current.y) {
+                self.current = pt;
+                changed = true;
+            }
+        } else if !down && self.dragging {
+            self.dragging = false;
+            changed = true;
+        }
+        self.was_down = down;
+
+        let rect = if self.dragging {
+            let x0 = self.start.x.min(self.current.x) as f32;
+            let y0 = self.start.y.min(self.current.y) as f32;
+            let x1 = self.start.x.max(self.current.x) as f32;
+            let y1 = self.start.y.max(self.current.y) as f32;
+            if (x1 - x0) >= 2.0 && (y1 - y0) >= 2.0 {
+                [x0, y0, x1, y1]
+            } else {
+                [0.0; 4]
+            }
+        } else {
+            [0.0; 4]
+        };
+        (rect, changed, self.dragging)
+    }
+}
+
+/// True when playback should pause (battery or maximized/fullscreen foreground window).
+pub unsafe fn should_pause(policy: PausePolicy, manual_pause: &AtomicBool) -> bool {
+    if manual_pause.load(Ordering::Relaxed) {
+        return true;
+    }
+    if policy.on_battery {
+        let mut power = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut power).is_ok() && power.ACLineStatus == 0 {
+            return true;
+        }
+    }
+    if !policy.on_fullscreen {
         return false;
     }
-    if IsIconic(fg).as_bool() {
+    let fg = GetForegroundWindow();
+    if fg.is_invalid() || IsIconic(fg).as_bool() {
         return false;
     }
     let mut name = [0u16; 32];
     let len = GetClassNameW(fg, &mut name) as usize;
     let class = String::from_utf16_lossy(&name[..len]);
-    if class == "Progman" || class == "WorkerW" {
+    if class == "Progman" || class == "WorkerW" || class == "Shell_TrayWnd" {
         return false;
     }
     if IsZoomed(fg).as_bool() {
@@ -435,11 +623,20 @@ unsafe fn should_pause() -> bool {
 }
 
 pub struct PlayHandle {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    pub stop: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub thread: Option<JoinHandle<()>>,
 }
 
 impl PlayHandle {
+    pub fn set_paused(&self, p: bool) {
+        self.paused.store(p, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.thread.take() {
@@ -455,19 +652,28 @@ impl Drop for PlayHandle {
 }
 
 pub fn play(path: &str) -> Result<(), Error> {
-    let movie = load(path)?;
+    let stream = AscStream::open(path)?;
     let stop = Arc::new(AtomicBool::new(false));
-    unsafe { run(movie, None, &stop, None) }
+    let paused = Arc::new(AtomicBool::new(false));
+    unsafe { run(stream, None, PausePolicy::default(), &stop, &paused, None) }
 }
 
-pub fn spawn(path: String, color_override: Option<[f32; 3]>) -> Result<PlayHandle, String> {
-    let movie = load(&path).map_err(|e| e.to_string())?;
+pub fn spawn(
+    path: String,
+    color_override: Option<[f32; 3]>,
+    policy: PausePolicy,
+) -> Result<PlayHandle, String> {
+    let stream = AscStream::open(&path).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
+    let paused_clone = Arc::clone(&paused);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let thread = std::thread::spawn(move || {
         let mut ready = Some(tx);
-        if let Err(e) = unsafe { run(movie, color_override, &stop_clone, ready.as_mut()) } {
+        if let Err(e) = unsafe {
+            run(stream, color_override, policy, &stop_clone, &paused_clone, ready.as_mut())
+        } {
             log_line(&format!("d3d11 run error: {e}"));
             if let Some(tx) = ready.take() {
                 let _ = tx.send(Err(e.to_string()));
@@ -475,7 +681,7 @@ pub fn spawn(path: String, color_override: Option<[f32; 3]>) -> Result<PlayHandl
         }
     });
     match rx.recv() {
-        Ok(Ok(())) => Ok(PlayHandle { stop, thread: Some(thread) }),
+        Ok(Ok(())) => Ok(PlayHandle { stop, paused, thread: Some(thread) }),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(e)
@@ -496,21 +702,31 @@ struct Constants {
     screen: [f32; 2],
     max_ramp: f32,
     _pad: f32,
+    sel_rect: [f32; 4],
 }
 
-unsafe fn run(
-    movie: crate::pack::Movie,
+unsafe fn create_d3d_pipeline(
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    cols: u32,
+    rows: u32,
+    is_color: bool,
     color_override: Option<[f32; 3]>,
-    stop: &AtomicBool,
-    mut ready: Option<&mut std::sync::mpsc::SyncSender<Result<(), String>>>,
-) -> Result<(), Error> {
-    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let (cols, rows) = (movie.cols as u32, movie.rows as u32);
+) -> Result<
+    (
+        IDXGISwapChain,
+        ID3D11Device,
+        ID3D11DeviceContext,
+        Option<ID3D11RenderTargetView>,
+        ID3D11Texture2D,
+        ID3D11Buffer,
+        Constants,
+    ),
+    Error,
+> {
     let cw = (width as u32 / cols).max(1);
     let ch = (height as u32 / rows).max(1);
-    let (hwnd, cover) = desktop_window(width, height)?;
-
     let swap_desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {
             Width: width as u32,
@@ -520,10 +736,9 @@ unsafe fn run(
         },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
+        BufferCount: 1,
         OutputWindow: hwnd,
         Windowed: true.into(),
-        // Blt model: works with layered child windows.
         SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
         Flags: 0,
     };
@@ -554,24 +769,31 @@ unsafe fn run(
     let mut ps = None;
     device.CreatePixelShader(&compile(s!("ps"), s!("ps_4_0"))?, None, Some(&mut ps))?;
 
-    let ramp = if movie.is_color { RAMP16 } else { RAMP10 };
-    let color_mode = if movie.is_color && color_override.is_none() { 1 } else { 0 };
+    let ramp_full: String = if is_color {
+        format!("{RAMP16}{EDGE4}")
+    } else {
+        RAMP10.to_string()
+    };
+    let max_ramp = if is_color { (RAMP16.len() - 1) as f32 } else { (RAMP10.len() - 1) as f32 };
+    let color_mode = if is_color && color_override.is_none() { 1 } else { 0 };
     let color = color_override.unwrap_or([0.0, 1.0, 0.4]);
 
-    let mut screen = vec![0u16; (cols * rows) as usize];
-    let screen_bytes = std::slice::from_raw_parts(screen.as_ptr().cast::<u8>(), screen.len() * 2);
+    let zeros = vec![0u16; (cols * rows) as usize];
+    let zero_bytes = std::slice::from_raw_parts(zeros.as_ptr().cast::<u8>(), zeros.len() * 2);
     let (cell_tex, cell_view) = texture(
         &device,
         cols,
         rows,
         cols * 2,
         DXGI_FORMAT_R16_UINT,
-        screen_bytes,
+        zero_bytes,
     )?;
+    drop(zeros);
+
     let atlas_cw = (cw * 3).max(24);
     let atlas_ch = (ch * 3).max(48);
-    let atlas = glyph_atlas(atlas_cw as i32, atlas_ch as i32, ramp)?;
-    let atlas_w = atlas_cw * ramp.len() as u32;
+    let atlas = glyph_atlas(atlas_cw as i32, atlas_ch as i32, &ramp_full)?;
+    let atlas_w = atlas_cw * ramp_full.len() as u32;
     let (_atlas_tex, atlas_view) = texture(
         &device,
         atlas_w,
@@ -580,6 +802,7 @@ unsafe fn run(
         DXGI_FORMAT_R8_UNORM,
         &atlas,
     )?;
+    drop(atlas);
 
     let constants = Constants {
         cell: [atlas_cw, atlas_ch],
@@ -587,8 +810,9 @@ unsafe fn run(
         color,
         color_mode,
         screen: [width as f32, height as f32],
-        max_ramp: (ramp.len() - 1) as f32,
+        max_ramp,
         _pad: 0.0,
+        sel_rect: [0.0; 4],
     };
     let buffer_desc = D3D11_BUFFER_DESC {
         ByteWidth: size_of::<Constants>() as u32,
@@ -601,11 +825,12 @@ unsafe fn run(
     };
     let mut cbuffer = None;
     device.CreateBuffer(&buffer_desc, Some(&init), Some(&mut cbuffer))?;
+    let cbuffer = cbuffer.ok_or("no cbuffer")?;
 
     ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx.VSSetShader(vs.as_ref(), None);
     ctx.PSSetShader(ps.as_ref(), None);
-    ctx.PSSetConstantBuffers(0, Some(&[cbuffer]));
+    ctx.PSSetConstantBuffers(0, Some(&[Some(cbuffer.clone())]));
     ctx.PSSetShaderResources(0, Some(&[Some(cell_view), Some(atlas_view)]));
     ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
         Width: width as f32,
@@ -614,11 +839,34 @@ unsafe fn run(
         ..Default::default()
     }]));
 
-    let interval = Duration::from_secs_f64(1.0 / movie.fps as f64);
+    Ok((swap, device, ctx, target, cell_tex, cbuffer, constants))
+}
+
+unsafe fn run(
+    mut stream: AscStream,
+    color_override: Option<[f32; 3]>,
+    policy: PausePolicy,
+    stop: &AtomicBool,
+    manual_pause: &AtomicBool,
+    mut ready: Option<&mut std::sync::mpsc::SyncSender<Result<(), String>>>,
+) -> Result<(), Error> {
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let (mut width, mut height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let (cols, rows) = (stream.cols as u32, stream.rows as u32);
+    let (mut hwnd, mut cover) = desktop_window(width, height)?;
+    let (mut swap, mut _device, mut ctx, mut target, mut cell_tex, mut cbuffer, mut constants) =
+        create_d3d_pipeline(hwnd, width, height, cols, rows, stream.is_color, color_override)?;
+
+    let mut screen = vec![0u16; (cols * rows) as usize];
+    let delta_len = if stream.is_color { screen.len() * 2 } else { screen.len() };
+    let mut delta = vec![0u8; delta_len];
+    let interval = Duration::from_secs_f64(1.0 / stream.fps as f64);
     let mut next = Instant::now();
-    let mut index = 0;
+    let mut index: u32 = 0;
     let mut msg = MSG::default();
     let mut first_frame = true;
+    let mut sel = SelectionTracker::new();
 
     let result: Result<(), Error> = (|| {
         loop {
@@ -631,31 +879,70 @@ unsafe fn run(
                 }
                 DispatchMessageW(&msg);
             }
-            // Explorer restarted and took our window with it.
-            if !IsWindow(Some(hwnd)).as_bool() {
-                return Ok(());
+
+            // Recover from Explorer restart, resolution change, or custom taskbar (cover) toggle.
+            let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let cover_lost = cover.is_some_and(|c| !IsWindow(Some(c)).as_bool());
+            let cover_appeared = cover.is_none() && has_desktop_cover();
+            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || cover_lost || cover_appeared {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
+                std::thread::sleep(Duration::from_millis(400));
+                width = cur_w;
+                height = cur_h;
+                if let Ok((new_hwnd, new_cover)) = desktop_window(width, height) {
+                    hwnd = new_hwnd;
+                    cover = new_cover;
+                    if let Ok((s, d, c, t, ct, cb, cst)) = create_d3d_pipeline(
+                        hwnd,
+                        width,
+                        height,
+                        cols,
+                        rows,
+                        stream.is_color,
+                        color_override,
+                    ) {
+                        swap = s;
+                        _device = d;
+                        ctx = c;
+                        target = t;
+                        cell_tex = ct;
+                        cbuffer = cb;
+                        constants = cst;
+                        first_frame = true;
+                    }
+                }
+                next = Instant::now();
+                continue;
             }
+
             if let Some(c) = cover {
                 if IsWindow(Some(c)).as_bool() {
                     place_above_cover(hwnd, c, width, height);
                 }
             }
-            if !first_frame && should_pause() {
-                std::thread::sleep(Duration::from_millis(250));
+
+            // Stop decoding and rendering completely when paused.
+            if !first_frame && should_pause(policy, manual_pause) {
+                std::thread::sleep(Duration::from_millis(500));
                 next = Instant::now();
                 continue;
             }
 
+            let (sel_rect, sel_changed, dragging) = sel.update(cover, hwnd);
+            if sel_changed {
+                constants.sel_rect = sel_rect;
+                ctx.UpdateSubresource(&cbuffer, 0, None, (&constants as *const Constants).cast(), 0, 0);
+            }
+
             if index == 0 {
-                screen.fill(0); // first delta is against a blank frame
+                stream.rewind()?;
+                screen.fill(0);
             }
-            let expected = if movie.is_color { screen.len() * 2 } else { screen.len() };
-            let delta = lz4_flex::decompress(&movie.frames[index], expected)?;
-            if delta.len() != expected {
-                return Err("corrupt frame".into());
-            }
-            let changed = first_frame || delta.iter().any(|&d| d != 0);
-            if movie.is_color {
+            stream.read_next_delta(&mut delta)?;
+            let changed = first_frame || sel_changed || delta.iter().any(|&d| d != 0);
+            if stream.is_color {
                 for (cell, pair) in screen.iter_mut().zip(delta.chunks_exact(2)) {
                     *cell ^= u16::from_le_bytes([pair[0], pair[1]]);
                 }
@@ -664,9 +951,8 @@ unsafe fn run(
                     *cell ^= d as u16;
                 }
             }
-            index = (index + 1) % movie.frames.len();
+            index = (index + 1) % stream.frame_count;
 
-            // Unchanged frames cost nothing on the GPU.
             if changed {
                 ctx.UpdateSubresource(&cell_tex, 0, None, screen.as_ptr().cast(), cols * 2, 0);
                 ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
@@ -675,13 +961,14 @@ unsafe fn run(
             }
             if first_frame {
                 first_frame = false;
-                log_line("d3d11 first frame presented");
+                trim_working_set();
                 if let Some(tx) = ready.take() {
                     let _ = tx.send(Ok(()));
                 }
             }
 
-            next += interval;
+            let step = if dragging { Duration::from_millis(16) } else { interval };
+            next += step;
             match next.checked_duration_since(Instant::now()) {
                 Some(wait) => std::thread::sleep(wait),
                 None => next = Instant::now(),

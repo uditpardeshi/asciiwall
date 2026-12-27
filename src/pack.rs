@@ -4,24 +4,79 @@
 //!   "ASC2": cols u16, rows u16, fps u16, frames u32,
 //!           per frame: length u32 + LZ4(u16 packed [ch:4 | r:4 | g:4 | b:4] XOR previous).
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const RAMP10: &str = " .:-=+*#%@";
 pub const RAMP16: &str = " .'`^\",:;!i+*#%@";
+pub const EDGE4: &str = "|-/\\";
 
 pub type Error = Box<dyn std::error::Error>;
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub struct Movie {
+pub struct AscStream {
     pub cols: u16,
     pub rows: u16,
     pub fps: u16,
+    pub frame_count: u32,
     pub is_color: bool,
-    pub frames: Vec<Vec<u8>>, // compressed deltas
+    reader: BufReader<File>,
+    comp_buf: Vec<u8>,
 }
 
-fn find_ffmpeg() -> std::path::PathBuf {
+impl AscStream {
+    pub fn open(path: &str) -> Result<Self, Error> {
+        let mut reader = BufReader::with_capacity(64 * 1024, File::open(path)?);
+        let mut hdr = [0u8; 14];
+        reader.read_exact(&mut hdr)?;
+        let is_color = match &hdr[..4] {
+            b"ASC1" => false,
+            b"ASC2" => true,
+            _ => return Err("not a valid .asc file".into()),
+        };
+        let cols = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let rows = u16::from_le_bytes([hdr[6], hdr[7]]);
+        let fps = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let frame_count = u32::from_le_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
+        if cols == 0 || rows == 0 || fps == 0 || frame_count == 0 {
+            return Err("not a valid .asc file".into());
+        }
+        Ok(Self {
+            cols,
+            rows,
+            fps,
+            frame_count,
+            is_color,
+            reader,
+            comp_buf: Vec::new(),
+        })
+    }
+
+    pub fn rewind(&mut self) -> Result<(), Error> {
+        self.reader.seek(SeekFrom::Start(14))?;
+        Ok(())
+    }
+
+    pub fn read_next_delta(&mut self, delta_out: &mut [u8]) -> Result<(), Error> {
+        let mut len_bytes = [0u8; 4];
+        self.reader.read_exact(&mut len_bytes)?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        if len > 16 * 1024 * 1024 {
+            return Err("corrupt frame length".into());
+        }
+        self.comp_buf.resize(len, 0);
+        self.reader.read_exact(&mut self.comp_buf)?;
+        let written = lz4_flex::decompress_into(&self.comp_buf, delta_out)?;
+        if written != delta_out.len() {
+            return Err("corrupt frame".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn find_ffmpeg() -> std::path::PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let local = dir.join("ffmpeg.exe");
@@ -42,10 +97,22 @@ fn find_ffmpeg() -> std::path::PathBuf {
 }
 
 pub fn pack(input: &str, output: &str, cols: u16, rows: u16, fps: u16) -> Result<(), Error> {
-    // Center-crop directly to 16:9 and scale straight to the target grid (skips 1080p intermediate).
+    let never = AtomicBool::new(false);
+    pack_with_progress(input, output, cols, rows, fps, &never, |_| {})
+}
+
+pub fn pack_with_progress<F: FnMut(u32)>(
+    input: &str,
+    output: &str,
+    cols: u16,
+    rows: u16,
+    fps: u16,
+    cancel: &AtomicBool,
+    mut on_frame: F,
+) -> Result<(), Error> {
     let filter = format!(
         "fps={fps},crop='min(iw,ih*16/9)':'min(ih,iw*9/16)',\
-         scale={cols}:{rows}:flags=bicubic,format=rgb24"
+         scale={cols}:{rows}:flags=lanczos,format=rgb24"
     );
     let mut cmd = Command::new(find_ffmpeg());
     cmd.args([
@@ -71,12 +138,13 @@ pub fn pack(input: &str, output: &str, cols: u16, rows: u16, fps: u16) -> Result
     let mut ffmpeg = cmd
         .spawn()
         .map_err(|e| format!("cannot run ffmpeg (is ffmpeg installed and on PATH?): {e}"))?;
-    let mut pipe = std::io::BufReader::with_capacity(
+    let mut pipe = BufReader::with_capacity(
         256 * 1024,
         ffmpeg.stdout.take().ok_or("no ffmpeg output")?,
     );
 
-    let mut out = std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(output)?);
+    let tmp_out = format!("{output}.part");
+    let mut out = std::io::BufWriter::with_capacity(256 * 1024, File::create(&tmp_out)?);
     out.write_all(b"ASC2")?;
     for v in [cols, rows, fps] {
         out.write_all(&v.to_le_bytes())?;
@@ -93,6 +161,13 @@ pub fn pack(input: &str, output: &str, cols: u16, rows: u16, fps: u16) -> Result
     const BAYER: [[i16; 2]; 2] = [[-6, 2], [6, -2]];
 
     while pipe.read_exact(&mut raw).is_ok() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = ffmpeg.kill();
+            let _ = ffmpeg.wait();
+            drop(out);
+            let _ = std::fs::remove_file(&tmp_out);
+            return Err("cancelled".into());
+        }
         for i in 0..cells {
             let x = i % cols_u;
             let y = i / cols_u;
@@ -101,7 +176,9 @@ pub fn pack(input: &str, output: &str, cols: u16, rows: u16, fps: u16) -> Result
             let g = raw[i * 3 + 1];
             let b = raw[i * 3 + 2];
             let luma = (77 * r as usize + 150 * g as usize + 29 * b as usize) >> 8;
-            let ch = ((luma * ramp_len) >> 8).min(ramp_len - 1) as u16;
+            // Gentle perceptual lift so shadow details keep distinct ASCII characters.
+            let boosted = ((luma * 290) >> 8).min(255);
+            let ch = ((boosted * ramp_len) >> 8).min(ramp_len - 1) as u16;
             let r4 = ((r as i16 + dither).clamp(0, 255) >> 4) as u16;
             let g4 = ((g as i16 + dither).clamp(0, 255) >> 4) as u16;
             let b4 = ((b as i16 + dither).clamp(0, 255) >> 4) as u16;
@@ -116,43 +193,20 @@ pub fn pack(input: &str, output: &str, cols: u16, rows: u16, fps: u16) -> Result
         out.write_all(&(packed.len() as u32).to_le_bytes())?;
         out.write_all(&packed)?;
         count += 1;
+        if count % 10 == 0 {
+            on_frame(count);
+        }
     }
     if !ffmpeg.wait()?.success() || count == 0 {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp_out);
         return Err("ffmpeg failed or video has no frames".into());
     }
     out.seek(SeekFrom::Start(10))?;
     out.write_all(&count.to_le_bytes())?;
     out.flush()?;
+    drop(out);
+    std::fs::rename(&tmp_out, output)?;
     println!("{output}: {count} frames, {cols}x{rows} @ {fps} fps (color 3D)");
     Ok(())
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn load(path: &str) -> Result<Movie, Error> {
-    let data = std::fs::read(path)?;
-    let bad = || Error::from("not a valid .asc file");
-    if data.len() < 14 {
-        return Err(bad());
-    }
-    let is_color = match &data[..4] {
-        b"ASC1" => false,
-        b"ASC2" => true,
-        _ => return Err(bad()),
-    };
-    let u16_at = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
-    let (cols, rows, fps) = (u16_at(4), u16_at(6), u16_at(8));
-    let count = u32::from_le_bytes(data[10..14].try_into()?);
-    if cols == 0 || rows == 0 || fps == 0 || count == 0 {
-        return Err(bad());
-    }
-    let mut frames = Vec::new();
-    let mut pos = 14;
-    for _ in 0..count {
-        let len = data.get(pos..pos + 4).ok_or_else(bad)?;
-        let len = u32::from_le_bytes(len.try_into()?) as usize;
-        pos += 4;
-        frames.push(data.get(pos..pos + len).ok_or_else(bad)?.to_vec());
-        pos += len;
-    }
-    Ok(Movie { cols, rows, fps, is_color, frames })
 }
