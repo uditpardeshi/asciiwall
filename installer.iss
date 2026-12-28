@@ -1,7 +1,7 @@
 ; Inno Setup script for asciiwall (per-user install, no admin rights required)
 ; Place ffmpeg.exe and FFMPEG_LICENSE.txt in dist\ (or pass /DFFMPEG_DIR=path to ISCC).
 #define MyAppName "asciiwall"
-#define MyAppVersion "2.0.5"
+#define MyAppVersion "2.0.6"
 #define MyAppExeName "asciiwall.exe"
 #define MyAppURL "https://github.com/uditpardeshi/asciiwall"
 #ifndef FFMPEG_DIR

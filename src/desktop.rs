@@ -93,6 +93,28 @@ impl DesktopHost {
     pub unsafe fn reveal(&self) {
         self.enforce_zorder();
         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        let vis = IsWindowVisible(self.hwnd).as_bool();
+        let mut cr = RECT::default();
+        let _ = GetClientRect(self.hwnd, &mut cr);
+        let cw = cr.right - cr.left;
+        let ch = cr.bottom - cr.top;
+        let mw = self.monitor_rect.right - self.monitor_rect.left;
+        let mh = self.monitor_rect.bottom - self.monitor_rect.top;
+        let parent_ok = match self.mode {
+            DesktopMode::ShellBackdrop => true,
+            _ => GetParent(self.hwnd) == Ok(self.parent),
+        };
+        log_line(&format!(
+            "desktop reveal: hwnd={:?} mode={} visible={} parent_ok={} client={}x{} mon={}x{}",
+            self.hwnd.0,
+            self.mode.as_str(),
+            vis,
+            parent_ok,
+            cw,
+            ch,
+            mw,
+            mh
+        ));
     }
 
     pub unsafe fn apply_opacity(&self, alpha: u8) {
@@ -133,15 +155,17 @@ impl DesktopHost {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
-                // Keep every WorkerW child of Progman strictly below our live wallpaper layer.
+                // Keep every WorkerW child of Progman strictly below our live wallpaper layer
+                // without swapping multiple WorkerW siblings against each other.
                 let mut prev: Option<HWND> = None;
+                let mut anchor = self.hwnd;
                 for _ in 0..8 {
                     match FindWindowExW(Some(self.progman), prev, w!("WorkerW"), None) {
                         Ok(w) if !w.is_invalid() => {
-                            if GetWindow(self.hwnd, GW_HWNDNEXT).unwrap_or_default() != w {
+                            if GetWindow(anchor, GW_HWNDNEXT).unwrap_or_default() != w {
                                 let _ = SetWindowPos(
                                     w,
-                                    Some(self.hwnd),
+                                    Some(anchor),
                                     0,
                                     0,
                                     0,
@@ -149,6 +173,7 @@ impl DesktopHost {
                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                                 );
                             }
+                            anchor = w;
                             prev = Some(w);
                         }
                         _ => break,
@@ -532,7 +557,9 @@ unsafe fn log_progman_children(progman: HWND, our_hwnd: HWND) {
     log_line(&format!("progman z-order (top->bot): {}", parts.join(" > ")));
 }
 
-/// Applies strict Task-View / Alt+Tab / Taskbar hiding styles and reparents cleanly.
+/// Reparents cleanly (handling windows-rs's null-previous-parent false error),
+/// applies strict Task-View / Alt+Tab / Taskbar hiding styles, flushes frame changes,
+/// and applies `WS_EX_LAYERED` + `LWA_ALPHA` before any DXGI swapchain is created.
 unsafe fn apply_child_styles_and_parent(
     hwnd: HWND,
     parent: HWND,
@@ -540,6 +567,12 @@ unsafe fn apply_child_styles_and_parent(
     alpha: u8,
 ) -> Result<(), String> {
     let _ = ShowWindow(hwnd, SW_HIDE);
+
+    // For a newly created top-level window, SetParent returns HWND(0) (previous parent)
+    // even on success, which windows-rs wraps as Err(...). Clear last error, ignore the
+    // return value, and verify with GetParent(hwnd) == Ok(parent) after style sync.
+    SetLastError(WIN32_ERROR(0));
+    let _ = SetParent(hwnd, Some(parent));
 
     let strip_style = WS_CAPTION.0
         | WS_THICKFRAME.0
@@ -563,20 +596,6 @@ unsafe fn apply_child_styles_and_parent(
     }
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
 
-    if (new_ex & WS_EX_LAYERED.0) != 0 {
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)
-            .map_err(|e| format!("SetLayeredWindowAttributes failed: {e}"))?;
-    }
-
-    let _ = SetParent(hwnd, Some(parent));
-    let actual_parent = GetParent(hwnd).unwrap_or_default();
-    if actual_parent != parent {
-        return Err(format!(
-            "SetParent failed (expected={:?}, actual={:?})",
-            parent.0, actual_parent.0
-        ));
-    }
-
     let _ = SetWindowPos(
         hwnd,
         None,
@@ -586,6 +605,21 @@ unsafe fn apply_child_styles_and_parent(
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
+
+    let actual_res = GetParent(hwnd);
+    if actual_res != Ok(parent) {
+        let last_err = GetLastError();
+        let actual_hwnd = actual_res.unwrap_or_default();
+        return Err(format!(
+            "SetParent verification failed (expected={:?}, actual={:?}, last_error={:?})",
+            parent.0, actual_hwnd.0, last_err
+        ));
+    }
+
+    if (new_ex & WS_EX_LAYERED.0) != 0 {
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)
+            .map_err(|e| format!("SetLayeredWindowAttributes failed: {e}"))?;
+    }
     Ok(())
 }
 
@@ -767,6 +801,18 @@ pub unsafe fn attach_desktop_window(alpha: u8) -> Result<DesktopHost, String> {
     }
 
     let client_rc = screen_rect_to_parent(parent, mon);
+    let cw = client_rc.right - client_rc.left;
+    let ch = client_rc.bottom - client_rc.top;
+    if cw <= 0 || ch <= 0 {
+        let _ = DestroyWindow(hwnd);
+        let msg = format!(
+            "desktop attach error: invalid mapped client rect ({},{},{},{}) for mon ({},{},{},{})",
+            client_rc.left, client_rc.top, client_rc.right, client_rc.bottom,
+            mon.left, mon.top, mon.right, mon.bottom
+        );
+        log_line(&msg);
+        return Err(msg);
+    }
     let insert_after = if mode == DesktopMode::Raised24H2 && !shell_dv.is_invalid() {
         shell_dv
     } else {
@@ -777,8 +823,8 @@ pub unsafe fn attach_desktop_window(alpha: u8) -> Result<DesktopHost, String> {
         Some(insert_after),
         client_rc.left,
         client_rc.top,
-        client_rc.right - client_rc.left,
-        client_rc.bottom - client_rc.top,
+        cw,
+        ch,
         SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
 
