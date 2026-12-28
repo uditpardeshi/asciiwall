@@ -687,7 +687,7 @@ pub unsafe fn desktop_window(
 
     let icons = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).ok();
     let child_worker = FindWindowExW(Some(progman), None, w!("WorkerW"), None).ok();
-    let (parent, _use_layered) = match (icons, child_worker) {
+    let (parent, use_layered) = match (icons, child_worker) {
         (_, Some(w)) => (w, true),
         (Some(_), None) => (progman, true),
         (None, None) => {
@@ -715,13 +715,14 @@ pub unsafe fn desktop_window(
     let mut origin = [POINT { x: 0, y: 0 }];
     MapWindowPoints(None, Some(parent), &mut origin);
 
-    // Avoid WS_EX_LAYERED when opaque (saves DWM redirection surface: ~8 MB at 1080p, ~32 MB at 4K).
-    let ex_style = if alpha < 255 { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+    // Windows 11 24H2/25H2 requires WS_EX_LAYERED on child windows hosted inside Progman/WorkerW
+    // so D3D11/DXGI frames composite properly behind SHELLDLL_DefView.
+    let ex_style = if use_layered || alpha < 255 { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
     let hwnd = CreateWindowExW(
         ex_style,
         w!("asciiwall"),
         w!("asciiwall"),
-        WS_CHILD | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         origin[0].x,
         origin[0].y,
         width,
@@ -731,7 +732,7 @@ pub unsafe fn desktop_window(
         Some(instance),
         None,
     )?;
-    if alpha < 255 {
+    if use_layered || alpha < 255 {
         SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
     }
     let insert_after = if parent == progman { icons.unwrap_or(HWND_TOP) } else { HWND_TOP };
@@ -742,7 +743,7 @@ pub unsafe fn desktop_window(
         origin[0].y,
         width,
         height,
-        SWP_NOACTIVATE,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
     )?;
 
     log_line(&format!(
@@ -753,7 +754,7 @@ pub unsafe fn desktop_window(
         hwnd.0,
         width,
         height,
-        alpha < 255
+        use_layered || alpha < 255
     ));
     Ok((hwnd, None))
 }
