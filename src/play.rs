@@ -29,7 +29,63 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::config::{shader_cache_dir, LiveOptions};
 use crate::pack::{AscStream, Error, EDGE4, RAMP10, RAMP16};
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Loads compiled HLSL bytecode from disk cache, falling back to D3DCompile only on cache miss.
+pub unsafe fn compile_cached(
+    cache_name: &str,
+    source: &str,
+    entry: PCSTR,
+    target: PCSTR,
+) -> Result<Vec<u8>, Error> {
+    let hash = fnv1a64(source.as_bytes());
+    let path = shader_cache_dir().join(format!("{cache_name}_{hash:016x}.cso"));
+    if let Ok(bytes) = std::fs::read(&path) {
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+    let mut code = None;
+    D3DCompile(
+        source.as_ptr().cast(),
+        source.len(),
+        None,
+        None,
+        None,
+        entry,
+        target,
+        0,
+        0,
+        &mut code,
+        None,
+    )?;
+    let code = code.ok_or("shader compile failed")?;
+    let bytes =
+        std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize())
+            .to_vec();
+    let _ = std::fs::write(&path, &bytes);
+    Ok(bytes)
+}
+
+pub unsafe fn apply_window_opacity(hwnd: HWND, alpha: u8) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex & WS_EX_LAYERED.0) == 0 && alpha < 255 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
+    }
+    if (ex & WS_EX_LAYERED.0) != 0 || alpha < 255 {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
 
 pub fn trim_working_set() {
     unsafe {
@@ -73,7 +129,7 @@ cbuffer C : register(b0) {
     uint color_mode;
     float2 screen;
     float max_ramp;
-    float _pad;
+    float brightness;
     float4 sel_rect;
 };
 
@@ -182,7 +238,7 @@ float4 ps(float4 p : SV_Position) : SV_Target {
 
     float shade = 0.64 + 0.60 * diff;
     float3 litCol = lerp(cleanCol, float3(1.0, 1.0, 1.0), spec * 0.42);
-    float3 rgb = litCol * (a * shade * 1.18 + spec * a * 0.48) + cleanCol * fill;
+    float3 rgb = (litCol * (a * shade * 1.18 + spec * a * 0.48) + cleanCol * fill) * brightness;
 
     // Translucent blue desktop drag-selection box (when active).
     if (sel_rect.z > sel_rect.x && sel_rect.w > sel_rect.y) {
@@ -269,7 +325,12 @@ pub unsafe fn place_above_cover(hwnd: HWND, cover: HWND, width: i32, height: i32
 
 /// Creates a window between the static wallpaper and the desktop icons.
 /// Returns `(hwnd, optional_desktop_cover_hwnd)`.
-pub unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HWND>), Error> {
+pub unsafe fn desktop_window(
+    width: i32,
+    height: i32,
+    detect_cover: bool,
+    alpha: u8,
+) -> Result<(HWND, Option<HWND>), Error> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = WNDCLASSW {
         lpfnWndProc: Some(wndproc),
@@ -280,7 +341,9 @@ pub unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HW
     RegisterClassW(&class);
 
     let mut cover = HWND::default();
-    let _ = EnumWindows(Some(find_desktop_cover), LPARAM(&mut cover as *mut _ as isize));
+    if detect_cover {
+        let _ = EnumWindows(Some(find_desktop_cover), LPARAM(&mut cover as *mut _ as isize));
+    }
     if !cover.is_invalid() {
         // Owned WS_POPUP directly above GPUI::Window so GPUI's DXGI swapchain
         // cannot cover it, while staying below normal apps/dock and click-through.
@@ -298,7 +361,7 @@ pub unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HW
             Some(instance),
             None,
         )?;
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
         place_above_cover(hwnd, cover, width, height);
         log_line(&format!(
             "desktop_window (above cover={:?}): hwnd={:?} size={}x{}",
@@ -340,7 +403,7 @@ pub unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HW
     let mut origin = [POINT { x: 0, y: 0 }];
     MapWindowPoints(None, Some(parent), &mut origin);
 
-    let ex_style = if use_layered { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+    let ex_style = if use_layered || alpha < 255 { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
     let hwnd = CreateWindowExW(
         ex_style,
         w!("asciiwall"),
@@ -355,8 +418,8 @@ pub unsafe fn desktop_window(width: i32, height: i32) -> Result<(HWND, Option<HW
         Some(instance),
         None,
     )?;
-    if use_layered {
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+    if use_layered || alpha < 255 {
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
     }
     let insert_after = if parent == progman { icons.unwrap_or(HWND_TOP) } else { HWND_TOP };
     SetWindowPos(
@@ -463,24 +526,8 @@ unsafe fn texture(
     Ok((tex, view.ok_or("no view")?))
 }
 
-unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, Error> {
-    let mut code = None;
-    D3DCompile(
-        SHADER.as_ptr().cast(),
-        SHADER.len(),
-        None,
-        None,
-        None,
-        entry,
-        target,
-        0,
-        0,
-        &mut code,
-        None,
-    )?;
-    let code = code.ok_or("shader compile failed")?;
-    Ok(std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize())
-        .to_vec())
+unsafe fn compile(name: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, Error> {
+    compile_cached(name, SHADER, entry, target)
 }
 
 pub struct SelectionTracker {
@@ -655,13 +702,14 @@ pub fn play(path: &str) -> Result<(), Error> {
     let stream = AscStream::open(path)?;
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
-    unsafe { run(stream, None, PausePolicy::default(), &stop, &paused, None) }
+    let opts = Arc::new(LiveOptions::from_config(&crate::config::AppConfig::default()));
+    unsafe { run(stream, None, opts, &stop, &paused, None) }
 }
 
 pub fn spawn(
     path: String,
     color_override: Option<[f32; 3]>,
-    policy: PausePolicy,
+    opts: Arc<LiveOptions>,
 ) -> Result<PlayHandle, String> {
     let stream = AscStream::open(&path).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -672,7 +720,7 @@ pub fn spawn(
     let thread = std::thread::spawn(move || {
         let mut ready = Some(tx);
         if let Err(e) = unsafe {
-            run(stream, color_override, policy, &stop_clone, &paused_clone, ready.as_mut())
+            run(stream, color_override, opts, &stop_clone, &paused_clone, ready.as_mut())
         } {
             log_line(&format!("d3d11 run error: {e}"));
             if let Some(tx) = ready.take() {
@@ -701,7 +749,7 @@ struct Constants {
     color_mode: u32,
     screen: [f32; 2],
     max_ramp: f32,
-    _pad: f32,
+    brightness: f32,
     sel_rect: [f32; 4],
 }
 
@@ -713,6 +761,7 @@ unsafe fn create_d3d_pipeline(
     rows: u32,
     is_color: bool,
     color_override: Option<[f32; 3]>,
+    brightness: f32,
 ) -> Result<
     (
         IDXGISwapChain,
@@ -765,9 +814,9 @@ unsafe fn create_d3d_pipeline(
     device.CreateRenderTargetView(&back, None, Some(&mut target))?;
 
     let mut vs = None;
-    device.CreateVertexShader(&compile(s!("vs"), s!("vs_4_0"))?, None, Some(&mut vs))?;
+    device.CreateVertexShader(&compile("ascii_vs", s!("vs"), s!("vs_4_0"))?, None, Some(&mut vs))?;
     let mut ps = None;
-    device.CreatePixelShader(&compile(s!("ps"), s!("ps_4_0"))?, None, Some(&mut ps))?;
+    device.CreatePixelShader(&compile("ascii_ps", s!("ps"), s!("ps_4_0"))?, None, Some(&mut ps))?;
 
     let ramp_full: String = if is_color {
         format!("{RAMP16}{EDGE4}")
@@ -811,7 +860,7 @@ unsafe fn create_d3d_pipeline(
         color_mode,
         screen: [width as f32, height as f32],
         max_ramp,
-        _pad: 0.0,
+        brightness,
         sel_rect: [0.0; 4],
     };
     let buffer_desc = D3D11_BUFFER_DESC {
@@ -845,7 +894,7 @@ unsafe fn create_d3d_pipeline(
 unsafe fn run(
     mut stream: AscStream,
     color_override: Option<[f32; 3]>,
-    policy: PausePolicy,
+    opts: Arc<LiveOptions>,
     stop: &AtomicBool,
     manual_pause: &AtomicBool,
     mut ready: Option<&mut std::sync::mpsc::SyncSender<Result<(), String>>>,
@@ -854,14 +903,16 @@ unsafe fn run(
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let (mut width, mut height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let (cols, rows) = (stream.cols as u32, stream.rows as u32);
-    let (mut hwnd, mut cover) = desktop_window(width, height)?;
+    let mut last_alpha = opts.alpha_byte();
+    let mut last_brightness = opts.brightness_scale();
+    let mut last_cover_pref = opts.keep_above_cover.load(Ordering::Relaxed);
+    let (mut hwnd, mut cover) = desktop_window(width, height, last_cover_pref, last_alpha)?;
     let (mut swap, mut _device, mut ctx, mut target, mut cell_tex, mut cbuffer, mut constants) =
-        create_d3d_pipeline(hwnd, width, height, cols, rows, stream.is_color, color_override)?;
+        create_d3d_pipeline(hwnd, width, height, cols, rows, stream.is_color, color_override, last_brightness)?;
 
     let mut screen = vec![0u16; (cols * rows) as usize];
     let delta_len = if stream.is_color { screen.len() * 2 } else { screen.len() };
     let mut delta = vec![0u8; delta_len];
-    let interval = Duration::from_secs_f64(1.0 / stream.fps as f64);
     let mut next = Instant::now();
     let mut index: u32 = 0;
     let mut msg = MSG::default();
@@ -880,18 +931,30 @@ unsafe fn run(
                 DispatchMessageW(&msg);
             }
 
+            let alpha_now = opts.alpha_byte();
+            if alpha_now != last_alpha {
+                last_alpha = alpha_now;
+                apply_window_opacity(hwnd, alpha_now);
+            }
+
+            let cover_pref = opts.keep_above_cover.load(Ordering::Relaxed);
+            let cover_pref_changed = cover_pref != last_cover_pref;
+            if cover_pref_changed {
+                last_cover_pref = cover_pref;
+            }
+
             // Recover from Explorer restart, resolution change, or custom taskbar (cover) toggle.
             let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let cover_lost = cover.is_some_and(|c| !IsWindow(Some(c)).as_bool());
-            let cover_appeared = cover.is_none() && has_desktop_cover();
-            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || cover_lost || cover_appeared {
+            let cover_appeared = cover_pref && cover.is_none() && has_desktop_cover();
+            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || cover_lost || cover_appeared || cover_pref_changed {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
                 std::thread::sleep(Duration::from_millis(400));
                 width = cur_w;
                 height = cur_h;
-                if let Ok((new_hwnd, new_cover)) = desktop_window(width, height) {
+                if let Ok((new_hwnd, new_cover)) = desktop_window(width, height, cover_pref, last_alpha) {
                     hwnd = new_hwnd;
                     cover = new_cover;
                     if let Ok((s, d, c, t, ct, cb, cst)) = create_d3d_pipeline(
@@ -902,6 +965,7 @@ unsafe fn run(
                         rows,
                         stream.is_color,
                         color_override,
+                        last_brightness,
                     ) {
                         swap = s;
                         _device = d;
@@ -923,6 +987,11 @@ unsafe fn run(
                 }
             }
 
+            let policy = PausePolicy {
+                on_battery: opts.pause_on_battery.load(Ordering::Relaxed),
+                on_fullscreen: opts.pause_on_fullscreen.load(Ordering::Relaxed),
+            };
+
             // Stop decoding and rendering completely when paused.
             if !first_frame && should_pause(policy, manual_pause) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -930,9 +999,18 @@ unsafe fn run(
                 continue;
             }
 
-            let (sel_rect, sel_changed, dragging) = sel.update(cover, hwnd);
-            if sel_changed {
+            let (sel_rect, sel_changed, dragging) = if opts.selection_box.load(Ordering::Relaxed) {
+                sel.update(cover, hwnd)
+            } else {
+                let had = constants.sel_rect[2] > constants.sel_rect[0];
+                ([0.0; 4], had, false)
+            };
+            let br_now = opts.brightness_scale();
+            let br_changed = (br_now - last_brightness).abs() > 0.005;
+            if sel_changed || br_changed {
                 constants.sel_rect = sel_rect;
+                constants.brightness = br_now;
+                last_brightness = br_now;
                 ctx.UpdateSubresource(&cbuffer, 0, None, (&constants as *const Constants).cast(), 0, 0);
             }
 
@@ -941,7 +1019,7 @@ unsafe fn run(
                 screen.fill(0);
             }
             stream.read_next_delta(&mut delta)?;
-            let changed = first_frame || sel_changed || delta.iter().any(|&d| d != 0);
+            let changed = first_frame || sel_changed || br_changed || delta.iter().any(|&d| d != 0);
             if stream.is_color {
                 for (cell, pair) in screen.iter_mut().zip(delta.chunks_exact(2)) {
                     *cell ^= u16::from_le_bytes([pair[0], pair[1]]);
@@ -967,7 +1045,12 @@ unsafe fn run(
                 }
             }
 
-            let step = if dragging { Duration::from_millis(16) } else { interval };
+            let eff_fps = opts.effective_fps(stream.fps as f64);
+            let step = if dragging {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_secs_f64(1.0 / eff_fps)
+            };
             next += step;
             match next.checked_duration_since(Instant::now()) {
                 Some(wait) => std::thread::sleep(wait),

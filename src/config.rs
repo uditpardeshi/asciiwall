@@ -1,6 +1,7 @@
-//! Persistent configuration, wallpaper library, and Windows autostart registry helper.
+//! Persistent configuration, live render options, wallpaper library, and Windows autostart helper.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WallpaperMode {
@@ -40,6 +41,13 @@ pub struct AppConfig {
     pub pause_on_battery: bool,
     pub pause_on_fullscreen: bool,
     pub autostart: bool,
+    pub restore_on_startup: bool,
+    pub selection_box: bool,
+    pub keep_above_cover: bool,
+    pub opacity: u8,
+    pub brightness: u8,
+    pub fps_cap: u16,
+    pub default_mode: WallpaperMode,
     pub last_source: Option<PathBuf>,
     pub last_asc: Option<PathBuf>,
     pub last_mode: WallpaperMode,
@@ -52,10 +60,70 @@ impl Default for AppConfig {
             pause_on_battery: true,
             pause_on_fullscreen: true,
             autostart: false,
+            restore_on_startup: true,
+            selection_box: true,
+            keep_above_cover: true,
+            opacity: 100,
+            brightness: 100,
+            fps_cap: 0,
+            default_mode: WallpaperMode::Original,
             last_source: None,
             last_asc: None,
             last_mode: WallpaperMode::Original,
             last_color: 0,
+        }
+    }
+}
+
+/// Shared atomic settings read directly by the wallpaper render threads so Settings apply live.
+pub struct LiveOptions {
+    pub pause_on_battery: AtomicBool,
+    pub pause_on_fullscreen: AtomicBool,
+    pub selection_box: AtomicBool,
+    pub keep_above_cover: AtomicBool,
+    pub opacity: AtomicU8,
+    pub brightness: AtomicU8,
+    pub fps_cap: AtomicU16,
+}
+
+impl LiveOptions {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            pause_on_battery: AtomicBool::new(cfg.pause_on_battery),
+            pause_on_fullscreen: AtomicBool::new(cfg.pause_on_fullscreen),
+            selection_box: AtomicBool::new(cfg.selection_box),
+            keep_above_cover: AtomicBool::new(cfg.keep_above_cover),
+            opacity: AtomicU8::new(cfg.opacity.clamp(30, 100)),
+            brightness: AtomicU8::new(cfg.brightness.clamp(40, 160)),
+            fps_cap: AtomicU16::new(cfg.fps_cap),
+        }
+    }
+
+    pub fn update_from_config(&self, cfg: &AppConfig) {
+        self.pause_on_battery.store(cfg.pause_on_battery, Ordering::Relaxed);
+        self.pause_on_fullscreen.store(cfg.pause_on_fullscreen, Ordering::Relaxed);
+        self.selection_box.store(cfg.selection_box, Ordering::Relaxed);
+        self.keep_above_cover.store(cfg.keep_above_cover, Ordering::Relaxed);
+        self.opacity.store(cfg.opacity.clamp(30, 100), Ordering::Relaxed);
+        self.brightness.store(cfg.brightness.clamp(40, 160), Ordering::Relaxed);
+        self.fps_cap.store(cfg.fps_cap, Ordering::Relaxed);
+    }
+
+    pub fn alpha_byte(&self) -> u8 {
+        let pct = self.opacity.load(Ordering::Relaxed).clamp(30, 100) as u32;
+        ((pct * 255 + 50) / 100).clamp(76, 255) as u8
+    }
+
+    pub fn brightness_scale(&self) -> f32 {
+        (self.brightness.load(Ordering::Relaxed).clamp(40, 160) as f32) / 100.0
+    }
+
+    pub fn effective_fps(&self, native_fps: f64) -> f64 {
+        let cap = self.fps_cap.load(Ordering::Relaxed) as f64;
+        if cap > 0.0 {
+            native_fps.min(cap).max(1.0)
+        } else {
+            native_fps.max(1.0)
         }
     }
 }
@@ -65,6 +133,12 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("asciiwall");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn shader_cache_dir() -> PathBuf {
+    let dir = data_dir().join("shaders");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -84,14 +158,22 @@ pub fn load_config() -> AppConfig {
     };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
         match k.trim() {
-            "pause_on_battery" => cfg.pause_on_battery = v.trim() != "0",
-            "pause_on_fullscreen" => cfg.pause_on_fullscreen = v.trim() != "0",
-            "autostart" => cfg.autostart = v.trim() == "1",
-            "last_source" if !v.trim().is_empty() => cfg.last_source = Some(PathBuf::from(v.trim())),
-            "last_asc" if !v.trim().is_empty() => cfg.last_asc = Some(PathBuf::from(v.trim())),
-            "last_mode" => cfg.last_mode = WallpaperMode::from_str(v.trim()),
-            "last_color" => cfg.last_color = v.trim().parse().unwrap_or(0),
+            "pause_on_battery" => cfg.pause_on_battery = v != "0",
+            "pause_on_fullscreen" => cfg.pause_on_fullscreen = v != "0",
+            "autostart" => cfg.autostart = v == "1",
+            "restore_on_startup" => cfg.restore_on_startup = v != "0",
+            "selection_box" => cfg.selection_box = v != "0",
+            "keep_above_cover" => cfg.keep_above_cover = v != "0",
+            "opacity" => cfg.opacity = v.parse::<u8>().unwrap_or(100).clamp(30, 100),
+            "brightness" => cfg.brightness = v.parse::<u8>().unwrap_or(100).clamp(40, 160),
+            "fps_cap" => cfg.fps_cap = v.parse::<u16>().unwrap_or(0),
+            "default_mode" => cfg.default_mode = WallpaperMode::from_str(v),
+            "last_source" if !v.is_empty() => cfg.last_source = Some(PathBuf::from(v)),
+            "last_asc" if !v.is_empty() => cfg.last_asc = Some(PathBuf::from(v)),
+            "last_mode" => cfg.last_mode = WallpaperMode::from_str(v),
+            "last_color" => cfg.last_color = v.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -103,6 +185,13 @@ pub fn save_config(cfg: &AppConfig) {
     out.push_str(&format!("pause_on_battery={}\n", u8::from(cfg.pause_on_battery)));
     out.push_str(&format!("pause_on_fullscreen={}\n", u8::from(cfg.pause_on_fullscreen)));
     out.push_str(&format!("autostart={}\n", u8::from(cfg.autostart)));
+    out.push_str(&format!("restore_on_startup={}\n", u8::from(cfg.restore_on_startup)));
+    out.push_str(&format!("selection_box={}\n", u8::from(cfg.selection_box)));
+    out.push_str(&format!("keep_above_cover={}\n", u8::from(cfg.keep_above_cover)));
+    out.push_str(&format!("opacity={}\n", cfg.opacity.clamp(30, 100)));
+    out.push_str(&format!("brightness={}\n", cfg.brightness.clamp(40, 160)));
+    out.push_str(&format!("fps_cap={}\n", cfg.fps_cap));
+    out.push_str(&format!("default_mode={}\n", cfg.default_mode.as_str()));
     if let Some(p) = &cfg.last_source {
         out.push_str(&format!("last_source={}\n", p.to_string_lossy()));
     }
@@ -117,7 +206,6 @@ pub fn save_config(cfg: &AppConfig) {
 pub fn load_library() -> Vec<LibraryItem> {
     let mut items = Vec::new();
     let Ok(text) = std::fs::read_to_string(data_dir().join("library.txt")) else {
-        // Seed with cached current.asc if present
         let legacy = data_dir().join("current.asc");
         if legacy.is_file() {
             items.push(LibraryItem {

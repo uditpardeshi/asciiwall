@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use windows::core::{s, Interface, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -21,10 +20,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::config::{AppConfig, LiveOptions};
 use crate::pack::Error;
 use crate::play::{
-    desktop_window, has_desktop_cover, log_line, place_above_cover, should_pause, trim_working_set,
-    PausePolicy, PlayHandle, SelectionTracker,
+    apply_window_opacity, compile_cached, desktop_window, has_desktop_cover, log_line,
+    place_above_cover, should_pause, trim_working_set, PausePolicy, PlayHandle, SelectionTracker,
 };
 
 pub fn is_still_image(path: &Path) -> bool {
@@ -65,7 +65,8 @@ cbuffer C : register(b0) {
     float2 uvScale;
     float2 uvOffset;
     uint is_nv12;
-    float3 _pad;
+    float brightness;
+    float2 _pad;
     float4 sel_rect;
 };
 
@@ -95,6 +96,7 @@ float4 ps(VSOut i) : SV_Target {
         float b = yc + 2.112402 * uv.x;
         rgb = saturate(float3(r, g, b));
     }
+    rgb = saturate(rgb * brightness);
     if (sel_rect.z > sel_rect.x && sel_rect.w > sel_rect.y) {
         if (i.pos.x >= sel_rect.x && i.pos.x <= sel_rect.z && i.pos.y >= sel_rect.y && i.pos.y <= sel_rect.w) {
             bool border = (i.pos.x < sel_rect.x + 1.5 || i.pos.x > sel_rect.z - 1.5 ||
@@ -108,36 +110,22 @@ float4 ps(VSOut i) : SV_Target {
 }
 "#;
 
-unsafe fn compile_direct(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>, Error> {
-    let mut code = None;
-    D3DCompile(
-        DIRECT_SHADER.as_ptr().cast(),
-        DIRECT_SHADER.len(),
-        None,
-        None,
-        None,
-        entry,
-        target,
-        0,
-        0,
-        &mut code,
-        None,
-    )?;
-    let code = code.ok_or("direct shader compile failed")?;
-    Ok(std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()).to_vec())
+unsafe fn compile_direct(name: &str, entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>, Error> {
+    compile_cached(name, DIRECT_SHADER, entry, target)
 }
 
 pub fn play(path: &str) -> Result<(), Error> {
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
-    let res = unsafe { run_direct(path, PausePolicy::default(), &stop, &paused, None) };
+    let opts = Arc::new(LiveOptions::from_config(&AppConfig::default()));
+    let res = unsafe { run_direct(path, opts, &stop, &paused, None) };
     if let Err(ref e) = res {
         log_line(&format!("direct play error: {e}"));
     }
     res
 }
 
-pub fn spawn(path: String, policy: PausePolicy) -> Result<PlayHandle, String> {
+pub fn spawn(path: String, opts: Arc<LiveOptions>) -> Result<PlayHandle, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
@@ -146,7 +134,7 @@ pub fn spawn(path: String, policy: PausePolicy) -> Result<PlayHandle, String> {
 
     let thread = std::thread::spawn(move || {
         let mut ready = Some(tx);
-        if let Err(e) = unsafe { run_direct(&path, policy, &stop_clone, &paused_clone, ready.as_mut()) } {
+        if let Err(e) = unsafe { run_direct(&path, opts, &stop_clone, &paused_clone, ready.as_mut()) } {
             log_line(&format!("direct run error: {e}"));
             if let Some(tx) = ready.take() {
                 let _ = tx.send(Err(e.to_string()));
@@ -213,9 +201,9 @@ unsafe fn create_d3d_device_and_swap(
     device.CreateRenderTargetView(&back, None, Some(&mut target))?;
 
     let mut vs = None;
-    device.CreateVertexShader(&compile_direct(s!("vs"), s!("vs_4_0"))?, None, Some(&mut vs))?;
+    device.CreateVertexShader(&compile_direct("direct_vs", s!("vs"), s!("vs_4_0"))?, None, Some(&mut vs))?;
     let mut ps = None;
-    device.CreatePixelShader(&compile_direct(s!("ps"), s!("ps_4_0"))?, None, Some(&mut ps))?;
+    device.CreatePixelShader(&compile_direct("direct_ps", s!("ps"), s!("ps_4_0"))?, None, Some(&mut ps))?;
 
     let samp_desc = D3D11_SAMPLER_DESC {
         Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -248,7 +236,8 @@ struct DirectConstants {
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
     is_nv12: u32,
-    _pad: [f32; 3],
+    brightness: f32,
+    _pad: [f32; 2],
     sel_rect: [f32; 4],
 }
 
@@ -260,6 +249,7 @@ unsafe fn set_aspect_cbuffer(
     scr_w: i32,
     scr_h: i32,
     is_nv12: bool,
+    brightness: f32,
 ) -> Result<(ID3D11Buffer, DirectConstants), Error> {
     let va = (vid_w.max(1) as f32) / (vid_h.max(1) as f32);
     let sa = (scr_w.max(1) as f32) / (scr_h.max(1) as f32);
@@ -274,7 +264,8 @@ unsafe fn set_aspect_cbuffer(
         uv_scale,
         uv_offset,
         is_nv12: u32::from(is_nv12),
-        _pad: [0.0; 3],
+        brightness,
+        _pad: [0.0; 2],
         sel_rect: [0.0; 4],
     };
     let desc = D3D11_BUFFER_DESC {
@@ -371,7 +362,7 @@ unsafe fn read_stream_meta(
 
 unsafe fn run_direct(
     path: &str,
-    policy: PausePolicy,
+    opts: Arc<LiveOptions>,
     stop: &AtomicBool,
     manual_pause: &AtomicBool,
     mut ready: Option<&mut std::sync::mpsc::SyncSender<Result<(), String>>>,
@@ -383,18 +374,20 @@ unsafe fn run_direct(
     let res = (|| -> Result<(), Error> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let (mut width, mut height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let (mut hwnd, mut cover) = desktop_window(width, height)?;
+        let mut last_alpha = opts.alpha_byte();
+        let mut last_brightness = opts.brightness_scale();
+        let mut last_cover_pref = opts.keep_above_cover.load(Ordering::Relaxed);
+        let (mut hwnd, mut cover) = desktop_window(width, height, last_cover_pref, last_alpha)?;
         let (mut swap, mut device, mut ctx, mut target) =
             create_d3d_device_and_swap(hwnd, width, height)?;
 
         let (mut reader, mut vid_w, mut vid_h, mut fps, mut is_nv12) = open_mf_reader(path, &device)?;
-        let (mut cbuf, mut dconst) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12)?;
+        let (mut cbuf, mut dconst) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness)?;
 
         let mut cpu_tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> = None;
         let mut nv12_tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView)> = None;
         let mut msg = MSG::default();
         let mut first_frame = true;
-        let mut interval = Duration::from_secs_f64(1.0 / fps);
         let mut next = Instant::now();
         let mut sel = SelectionTracker::new();
 
@@ -409,17 +402,29 @@ unsafe fn run_direct(
                 DispatchMessageW(&msg);
             }
 
+            let alpha_now = opts.alpha_byte();
+            if alpha_now != last_alpha {
+                last_alpha = alpha_now;
+                apply_window_opacity(hwnd, alpha_now);
+            }
+
+            let cover_pref = opts.keep_above_cover.load(Ordering::Relaxed);
+            let cover_pref_changed = cover_pref != last_cover_pref;
+            if cover_pref_changed {
+                last_cover_pref = cover_pref;
+            }
+
             let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let cover_lost = cover.is_some_and(|c| !IsWindow(Some(c)).as_bool());
-            let cover_appeared = cover.is_none() && has_desktop_cover();
-            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || cover_lost || cover_appeared {
+            let cover_appeared = cover_pref && cover.is_none() && has_desktop_cover();
+            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || cover_lost || cover_appeared || cover_pref_changed {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
                 std::thread::sleep(Duration::from_millis(400));
                 width = cur_w;
                 height = cur_h;
-                if let Ok((new_hwnd, new_cover)) = desktop_window(width, height) {
+                if let Ok((new_hwnd, new_cover)) = desktop_window(width, height, cover_pref, last_alpha) {
                     hwnd = new_hwnd;
                     cover = new_cover;
                     if let Ok((s, d, c, t)) = create_d3d_device_and_swap(hwnd, width, height) {
@@ -435,8 +440,7 @@ unsafe fn run_direct(
                             vid_h = vh;
                             fps = f;
                             is_nv12 = nv12;
-                            interval = Duration::from_secs_f64(1.0 / fps);
-                            if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12) {
+                            if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness) {
                                 cbuf = cb;
                                 dconst = dc;
                             }
@@ -454,15 +458,29 @@ unsafe fn run_direct(
                 }
             }
 
+            let policy = PausePolicy {
+                on_battery: opts.pause_on_battery.load(Ordering::Relaxed),
+                on_fullscreen: opts.pause_on_fullscreen.load(Ordering::Relaxed),
+            };
+
             if !first_frame && should_pause(policy, manual_pause) {
                 std::thread::sleep(Duration::from_millis(500));
                 next = Instant::now();
                 continue;
             }
 
-            let (sel_rect, sel_changed, _) = sel.update(cover, hwnd);
-            if sel_changed {
+            let (sel_rect, sel_changed, _) = if opts.selection_box.load(Ordering::Relaxed) {
+                sel.update(cover, hwnd)
+            } else {
+                let had = dconst.sel_rect[2] > dconst.sel_rect[0];
+                ([0.0; 4], had, false)
+            };
+            let br_now = opts.brightness_scale();
+            let br_changed = (br_now - last_brightness).abs() > 0.005;
+            if sel_changed || br_changed {
                 dconst.sel_rect = sel_rect;
+                dconst.brightness = br_now;
+                last_brightness = br_now;
                 ctx.UpdateSubresource(&cbuf, 0, None, (&dconst as *const DirectConstants).cast(), 0, 0);
             }
 
@@ -485,8 +503,7 @@ unsafe fn run_direct(
                     vid_h = vh;
                     fps = f;
                     is_nv12 = nv12;
-                    interval = Duration::from_secs_f64(1.0 / fps);
-                    if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12) {
+                    if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness) {
                         cbuf = cb;
                         dconst = dc;
                     }
@@ -615,7 +632,8 @@ unsafe fn run_direct(
                 }
             }
 
-            next += interval;
+            let eff_fps = opts.effective_fps(fps);
+            next += Duration::from_secs_f64(1.0 / eff_fps);
             match next.checked_duration_since(Instant::now()) {
                 Some(wait) => std::thread::sleep(wait),
                 None => next = Instant::now(),
