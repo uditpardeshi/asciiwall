@@ -1,7 +1,9 @@
 //! Phase 1: Direct Mode — Still images via Windows Wallpaper API (zero background process),
 //! and Original video/GIF playback via Windows Media Foundation + D3D11 hardware decoding.
 
-use std::path::Path;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,13 +23,129 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{AppConfig, LiveOptions};
-use crate::pack::{Error, RAMP16};
+use crate::config::{screen_opt_cache_for, AppConfig, LiveOptions};
+use crate::pack::{find_ffmpeg, Error, RAMP16};
 use crate::play::{
     apply_window_opacity, compile_cached, desktop_icons_visible, desktop_window, glyph_atlas,
     has_shell_backdrop, log_line, should_pause, sync_backdrop_overlay, trim_working_set,
     PausePolicy, PlayHandle, SelectionTracker, ANIM_DURATION_SECS,
 };
+
+pub fn is_gif(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+}
+
+/// Returns the monitor's exact resolution rounded to multiples of 16 (prevents H.264 green padding strip).
+pub fn monitor_aligned_size() -> (u32, u32) {
+    unsafe {
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(640) as u32;
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(360) as u32;
+        ((sw & !15).max(640), (sh & !15).max(368))
+    }
+}
+
+/// Reads encoded video dimensions quickly via Media Foundation without decoding frames.
+pub fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let started = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let res = (|| -> Option<(u32, u32)> {
+            if !started {
+                return None;
+            }
+            let wide: Vec<u16> = path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
+            let mt = reader
+                .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+                .ok()?;
+            let sz = mt.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            let (w, h) = ((sz >> 32) as u32, (sz & 0xFFFF_FFFF) as u32);
+            if w > 0 && h > 0 { Some((w, h)) } else { None }
+        })();
+        if started {
+            let _ = MFShutdown();
+        }
+        CoUninitialize();
+        res
+    }
+}
+
+/// Builds a cached exact-monitor-resolution H.264 copy (`-refs 1 -bf 0 -crf 20`) to slash RAM
+/// on laptops with heavy 4K DXVA pools or missing hardware codecs.
+pub fn build_screen_res_copy(
+    src: &Path,
+    target_w: u32,
+    target_h: u32,
+    cancel: &AtomicBool,
+    mut on_tick: impl FnMut(u32),
+) -> Result<PathBuf, String> {
+    let dst = screen_opt_cache_for(src, target_w, target_h);
+    if dst.is_file() {
+        return Ok(dst);
+    }
+    let tmp = dst.with_extension("tmp.mp4");
+    let vf = format!(
+        "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}"
+    );
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(find_ffmpeg());
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src)
+        .args([
+            "-vf", &vf,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-pix_fmt", "yuv420p",
+            "-refs", "1",
+            "-bf", "0",
+            "-g", "48",
+            "-an",
+            "-movflags", "+faststart",
+        ])
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+    let mut tick: u32 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return Err("cancelled".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() && tmp.is_file() => {
+                let _ = std::fs::rename(&tmp, &dst);
+                return Ok(dst);
+            }
+            Ok(Some(_)) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("ffmpeg failed to optimize video".into());
+            }
+            Ok(None) => {
+                tick = tick.saturating_add(1);
+                on_tick(tick);
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("ffmpeg wait error: {e}"));
+            }
+        }
+    }
+}
 
 pub fn is_still_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -417,12 +535,17 @@ pub fn play(path: &str) -> Result<(), Error> {
     res
 }
 
-pub fn spawn(path: String, opts: Arc<LiveOptions>, animate: bool) -> Result<PlayHandle, String> {
+/// Returns `(handle, fell_back_to_rgb32)`.
+pub fn spawn(
+    path: String,
+    opts: Arc<LiveOptions>,
+    animate: bool,
+) -> Result<(PlayHandle, bool), String> {
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
     let paused_clone = Arc::clone(&paused);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<bool, String>>(1);
 
     let thread = std::thread::spawn(move || {
         let mut ready = Some(tx);
@@ -435,7 +558,7 @@ pub fn spawn(path: String, opts: Arc<LiveOptions>, animate: bool) -> Result<Play
     });
 
     match rx.recv() {
-        Ok(Ok(())) => Ok(PlayHandle { stop, paused, thread: Some(thread) }),
+        Ok(Ok(rgb32_fallback)) => Ok((PlayHandle { stop, paused, thread: Some(thread) }, rgb32_fallback)),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(e)
@@ -619,6 +742,22 @@ unsafe fn open_mf_reader(
                                         let _ = out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
                                         let _ = out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
                                         if reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &out_type).is_ok() {
+                                            // Ask HW decoder to keep worker threads minimal where supported.
+                                            let mut codec_api: *mut std::ffi::c_void = std::ptr::null_mut();
+                                            if reader
+                                                .GetServiceForStream(
+                                                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                                                    &windows::core::GUID::zeroed(),
+                                                    &ICodecAPI::IID,
+                                                    &mut codec_api,
+                                                )
+                                                .is_ok()
+                                                && !codec_api.is_null()
+                                            {
+                                                let api = ICodecAPI::from_raw(codec_api);
+                                                let v1 = VARIANT::from(1u32);
+                                                let _ = api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &v1);
+                                            }
                                             let (r, w, h, f, nv12) = read_stream_meta(&reader, true)?;
                                             return Ok((r, w, h, f, nv12, true));
                                         }
@@ -716,7 +855,7 @@ unsafe fn run_direct(
     animate: bool,
     stop: &AtomicBool,
     manual_pause: &AtomicBool,
-    mut ready: Option<&mut std::sync::mpsc::SyncSender<Result<(), String>>>,
+    mut ready: Option<&mut std::sync::mpsc::SyncSender<Result<bool, String>>>,
 ) -> Result<(), Error> {
     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -754,6 +893,7 @@ unsafe fn run_direct(
         let mut msg = MSG::default();
         let mut first_frame = true;
         let mut was_paused = false;
+        let mut last_trim = Instant::now();
         let mut next = Instant::now();
         let mut sel = SelectionTracker::new();
 
@@ -870,9 +1010,14 @@ unsafe fn run_direct(
                 ctx.UpdateSubresource(&cbuf, 0, None, (&dconst as *const DirectConstants).cast(), 0, 0);
             }
             if anim_t >= 1.0 && anim_atlas.is_some() {
-                // Free the temporary glyph atlas immediately after the 2s reveal ends (0 ongoing RAM).
+                // Free the temporary glyph atlas and trim working set immediately after reveal ends.
                 ctx.PSSetShaderResources(3, Some(&[None]));
                 anim_atlas = None;
+                trim_working_set();
+                last_trim = Instant::now();
+            } else if !first_frame && last_trim.elapsed() >= Duration::from_secs(30) {
+                trim_working_set();
+                last_trim = Instant::now();
             }
 
             let mut flags = 0u32;
@@ -909,18 +1054,54 @@ unsafe fn run_direct(
             }
 
             if let Some(sample) = sample {
-                if let Ok(buf) = sample.ConvertToContiguousBuffer() {
+                // Prefer GetBufferByIndex(0) to avoid forcing an extra contiguous CPU buffer allocation.
+                let buf_opt = sample
+                    .GetBufferByIndex(0)
+                    .or_else(|_| sample.ConvertToContiguousBuffer());
+                if let Ok(buf) = buf_opt {
                     let mut rendered = false;
-                    // Hardware GPU path: keep NV12 frame on the GPU via CopySubresourceRegion.
+                    // Hardware GPU path: keep NV12 frame on the GPU. Avoid extra CopySubresourceRegion
+                    // when the decoder texture already supports direct shader sampling (saves ~12 MB at 4K).
                     if is_nv12 && is_dxgi_nv12 {
                         if let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() {
                             let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
                             if dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex).is_ok() && !raw_tex.is_null() {
                                 let tex = ID3D11Texture2D::from_raw(raw_tex);
                                 let sub = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
-                                if nv12_tex.is_none() {
-                                    let mut tdesc = D3D11_TEXTURE2D_DESC::default();
-                                    tex.GetDesc(&mut tdesc);
+                                let mut tdesc = D3D11_TEXTURE2D_DESC::default();
+                                tex.GetDesc(&mut tdesc);
+                                let can_bind_direct = (tdesc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0
+                                    && tdesc.ArraySize == 1
+                                    && sub == 0;
+                                if can_bind_direct {
+                                    let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                                        Format: DXGI_FORMAT_R8_UNORM,
+                                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                            Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                                        },
+                                    };
+                                    let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                                        Format: DXGI_FORMAT_R8G8_UNORM,
+                                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                            Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                                        },
+                                    };
+                                    let (mut sy, mut suv) = (None, None);
+                                    if device.CreateShaderResourceView(&tex, Some(&y_desc), Some(&mut sy)).is_ok()
+                                        && device.CreateShaderResourceView(&tex, Some(&uv_desc), Some(&mut suv)).is_ok()
+                                    {
+                                        if let (Some(sy), Some(suv)) = (sy, suv) {
+                                            ctx.PSSetShaderResources(0, Some(&[Some(sy), Some(suv), None]));
+                                            ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
+                                            ctx.Draw(3, 0);
+                                            let _ = swap.Present(0, DXGI_PRESENT(0));
+                                            rendered = true;
+                                        }
+                                    }
+                                }
+                                if !rendered && nv12_tex.is_none() {
                                     let desc = D3D11_TEXTURE2D_DESC {
                                         Width: tdesc.Width,
                                         Height: tdesc.Height,
@@ -960,13 +1141,15 @@ unsafe fn run_direct(
                                         }
                                     }
                                 }
-                                if let Some((ref dst, ref sy, ref suv)) = nv12_tex {
-                                    ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, &tex, sub, None);
-                                    ctx.PSSetShaderResources(0, Some(&[Some(sy.clone()), Some(suv.clone()), None]));
-                                    ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
-                                    ctx.Draw(3, 0);
-                                    let _ = swap.Present(0, DXGI_PRESENT(0));
-                                    rendered = true;
+                                if !rendered {
+                                    if let Some((ref dst, ref sy, ref suv)) = nv12_tex {
+                                        ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, &tex, sub, None);
+                                        ctx.PSSetShaderResources(0, Some(&[Some(sy.clone()), Some(suv.clone()), None]));
+                                        ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
+                                        ctx.Draw(3, 0);
+                                        let _ = swap.Present(0, DXGI_PRESENT(0));
+                                        rendered = true;
+                                    }
                                 }
                             }
                         }
@@ -1085,8 +1268,9 @@ unsafe fn run_direct(
                             anim_start = Some(Instant::now());
                         }
                         trim_working_set();
+                        last_trim = Instant::now();
                         if let Some(tx) = ready.take() {
-                            let _ = tx.send(Ok(()));
+                            let _ = tx.send(Ok(!is_nv12));
                         }
                     }
                 }

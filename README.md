@@ -22,7 +22,7 @@ A lightweight, low-resource Windows live wallpaper app in Rust supporting **Orig
   - System tray icon (`Open asciiwall`, `Pause/Resume`, `Stop Wallpaper`, `Exit`); closing the window hides to tray, frees GDI UI resources, and trims working set.
 - **Live Settings** (apply immediately via `Arc<LiveOptions>` without restarting playback):
   - **Startup & Power**: Start with Windows (minimized to tray), Restore last wallpaper on startup, Pause on battery power, Pause on fullscreen or maximized window, Check for updates on startup.
-  - **Playback & Desktop**: Default mode for new videos (`Original` / `ASCII`), Wallpaper brightness (`60%`–`140%`), Wallpaper opacity (`50%`–`100%`), Max frame rate (`Native`, `15`, `24`, `30`, `60` fps), Software video decoding (lower RAM commit), Play ASCII reveal animation on apply, Blue desktop drag-selection box.
+  - **Playback & Desktop**: Default mode for new videos (`Original` / `ASCII`), Wallpaper brightness (`60%`–`140%`), Wallpaper opacity (`50%`–`100%`), Max frame rate (`Native`, `15`, `24`, `30`, `60` fps), Match monitor resolution (lower RAM), Software video decoding (lower RAM commit), Play ASCII reveal animation on apply, Blue desktop drag-selection box.
   - Quick **Open Logs** and **Updates** buttons in Settings.
   - **Built-in GitHub Auto-Updater**: Uses Windows' built-in `curl.exe` (zero extra crates) to check `releases/latest`, prompt the user (Yes/No), download and verify the PE header (`MZ`), swap via a detached helper, and relaunch cleanly.
 - **Smart Desktop & Auto-Hide Taskbar Integration**:
@@ -40,8 +40,8 @@ A lightweight, low-resource Windows live wallpaper app in Rust supporting **Orig
 |---|---:|---:|---:|---:|---:|
 | **Paused** (4K loaded, tray hidden) | `0%` | `0%` | `0.98 MB` | **`0.35 MB`** | `261.91 MB` |
 | **ASCII playing** (`ASC2`) | `0.98%` | `13%` | `17.95 MB` | **`4.71 MB`** | **`19.94 MB`** |
-| **Original 1080p** (full quality HW) | `4.30%` | `29%` | `11.44 MB` | **`8.32 MB`** | `79.14 MB` |
-| **Original 4K** (full quality HW) | `2.54%` | `33%` | `21.88 MB` | **`18.49 MB`** | `262.62 MB` |
+| **Original 1080p** (full quality HW) | `4.30%` | `29%` | **`2.42 MB`** | **`0.77 MB`** | **`78.21 MB`** |
+| **Original 4K** (full quality HW, post-reveal) | `2.54%` | `33%` | **`9.10 MB`** | **`3.97 MB`** | **`193.19 MB`** |
 | **Still images** | `0%` | `0%` | `0 MB` | **`0 MB`** | `0 MB` |
 
 *(Task Manager's active Memory column stays under 20 MB in every mode. Commit size in Original mode reflects the GPU driver's DXVA reference buffer pool for full-resolution hardware decoding; toggling **Software video decoding** avoids that pool at higher CPU cost.)*
@@ -87,5 +87,5 @@ asciiwall play-direct <video>                     # Play Original video via Medi
 - `src/play.rs` — Dynamic 3D ASCII D3D11 renderer, coarse-to-fine reveal shader, `.cso` shader cache, generic shell backdrop detection, auto-hide taskbar-safe bounds, `minimize_all_windows()`, and `SelectionTracker`
 - `src/updater.rs` — Zero-dependency GitHub release checker and self-updater (`curl.exe` + PE validation + detached swap/relaunch)
 - `app.ico` / `app.rc` / `build.rs` — Multi-size transparent icon (16–256 px) and Windows resource/manifest embedding
-- `installer.iss` — Inno Setup installer script (`v1.2.1`)
+- `installer.iss` — Inno Setup installer script (`v1.2.2`)
 - `.cargo/config.toml` — Static CRT configuration (`+crt-static`)

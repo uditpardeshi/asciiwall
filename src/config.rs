@@ -46,6 +46,7 @@ pub struct AppConfig {
     pub sw_decode: bool,
     pub apply_anim: bool,
     pub check_updates: bool,
+    pub match_screen_res: bool,
     pub opacity: u8,
     pub brightness: u8,
     pub fps_cap: u16,
@@ -67,6 +68,7 @@ impl Default for AppConfig {
             sw_decode: false,
             apply_anim: true,
             check_updates: true,
+            match_screen_res: false,
             opacity: 100,
             brightness: 100,
             fps_cap: 0,
@@ -147,6 +149,24 @@ pub fn shader_cache_dir() -> PathBuf {
     dir
 }
 
+pub fn screen_opt_cache_for(source: &Path, target_w: u32, target_h: u32) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    source.to_string_lossy().hash(&mut h);
+    if let Ok(meta) = std::fs::metadata(source) {
+        meta.len().hash(&mut h);
+        if let Ok(m) = meta.modified() {
+            if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
+                d.as_secs().hash(&mut h);
+            }
+        }
+    }
+    let dir = data_dir().join("screen_cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("opt_{:016x}_{}x{}.mp4", h.finish(), target_w, target_h))
+}
+
 pub fn asc_cache_for(source: &Path) -> PathBuf {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -172,6 +192,7 @@ pub fn load_config() -> AppConfig {
             "sw_decode" => cfg.sw_decode = v == "1",
             "apply_anim" => cfg.apply_anim = v != "0",
             "check_updates" => cfg.check_updates = v != "0",
+            "match_screen_res" => cfg.match_screen_res = v == "1",
             "opacity" => cfg.opacity = v.parse::<u8>().unwrap_or(100).clamp(30, 100),
             "brightness" => cfg.brightness = v.parse::<u8>().unwrap_or(100).clamp(40, 160),
             "fps_cap" => cfg.fps_cap = v.parse::<u16>().unwrap_or(0),
@@ -196,6 +217,7 @@ pub fn save_config(cfg: &AppConfig) {
     out.push_str(&format!("sw_decode={}\n", u8::from(cfg.sw_decode)));
     out.push_str(&format!("apply_anim={}\n", u8::from(cfg.apply_anim)));
     out.push_str(&format!("check_updates={}\n", u8::from(cfg.check_updates)));
+    out.push_str(&format!("match_screen_res={}\n", u8::from(cfg.match_screen_res)));
     out.push_str(&format!("opacity={}\n", cfg.opacity.clamp(30, 100)));
     out.push_str(&format!("brightness={}\n", cfg.brightness.clamp(40, 160)));
     out.push_str(&format!("fps_cap={}\n", cfg.fps_cap));

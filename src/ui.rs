@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
     asc_cache_for, data_dir, load_config, load_library, save_config, save_library,
-    set_windows_autostart, AppConfig, LibraryItem, LiveOptions, WallpaperMode,
+    screen_opt_cache_for, set_windows_autostart, AppConfig, LibraryItem, LiveOptions,
+    WallpaperMode,
 };
 use crate::direct;
 use crate::pack::{self, Error};
@@ -83,6 +84,7 @@ const ID_SET_SW_DECODE: isize = 315;
 const ID_SET_APPLY_ANIM: isize = 316;
 const ID_SET_CHECK_UPDATES: isize = 317;
 const ID_SET_UPDATE_NOW: isize = 318;
+const ID_SET_MATCH_RES: isize = 319;
 
 const WM_PACK_PROGRESS: u32 = WM_APP + 1;
 const WM_PACK_DONE: u32 = WM_APP + 2;
@@ -91,6 +93,7 @@ const WM_DROPDOWN_PICK: u32 = WM_APP + 4;
 const WM_SHOW_EXISTING: u32 = WM_APP + 10;
 const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 11;
 const WM_UPDATE_INSTALL_DONE: u32 = WM_APP + 12;
+const WM_OPT_DONE: u32 = WM_APP + 13;
 
 const CLR_BG: u32 = 0x001E_1C1C;          // #1C1C1E macOS dark window base
 const CLR_SIDEBAR: u32 = 0x0025_2222;     // #222225 macOS sidebar surface
@@ -174,6 +177,7 @@ struct SettingsState {
     sw_decode: bool,
     apply_anim: bool,
     check_updates: bool,
+    match_screen_res: bool,
     default_mode_idx: usize,
     brightness_idx: usize,
     opacity_idx: usize,
@@ -1079,6 +1083,46 @@ unsafe fn start_conversion(state: &mut AppState, idx: usize) {
     });
 }
 
+unsafe fn start_screen_opt(state: &mut AppState, idx: usize) {
+    let item = state.library[idx].clone();
+    let (tw, th) = direct::monitor_aligned_size();
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.cancel_flag = Some(Arc::clone(&cancel));
+    state.converting = true;
+    state.progress_pct = 12;
+    if state.ui_built {
+        let _ = EnableWindow(state.apply_btn, false);
+        let _ = EnableWindow(state.add_btn, false);
+        let _ = ShowWindow(state.progress_bar, SW_SHOW);
+        let _ = ShowWindow(state.cancel_btn, SW_SHOW);
+        let _ = InvalidateRect(Some(state.progress_bar), None, false);
+        set_text(
+            state.status_lbl,
+            &format!("Optimizing \"{}\" to {tw}x{th} for lower RAM...", item.name),
+        );
+    }
+    let src = item.source_path;
+    let hwnd_val = state.hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let res = direct::build_screen_res_copy(&src, tw, th, &cancel, |tick| {
+            let pct = 10 + (tick * 3 % 85);
+            let _ = PostMessageW(
+                Some(HWND(hwnd_val as *mut _)),
+                WM_PACK_PROGRESS,
+                WPARAM(pct as usize),
+                LPARAM(1),
+            );
+        });
+        let payload = Box::into_raw(Box::new(PackResult { item_idx: idx, outcome: res }));
+        let _ = PostMessageW(
+            Some(HWND(hwnd_val as *mut _)),
+            WM_OPT_DONE,
+            WPARAM(0),
+            LPARAM(payload as isize),
+        );
+    });
+}
+
 unsafe fn apply_item(state: &mut AppState, idx: usize, allow_anim: bool) {
     if idx >= state.library.len() || state.converting {
         return;
@@ -1131,8 +1175,26 @@ unsafe fn apply_item(state: &mut AppState, idx: usize, allow_anim: bool) {
     }
 
     if item.mode == WallpaperMode::Original {
-        match direct::spawn(item.source_path.to_string_lossy().into_owned(), opts, animate) {
-            Ok(handle) => {
+        let (tw, th) = direct::monitor_aligned_size();
+        let opt_cached = screen_opt_cache_for(&item.source_path, tw, th);
+        let play_target = if state.config.match_screen_res && !direct::is_gif(&item.source_path) {
+            if opt_cached.is_file() {
+                opt_cached
+            } else if direct::video_dimensions(&item.source_path).is_some_and(|(vw, vh)| vw > tw || vh > th) {
+                start_screen_opt(state, idx);
+                return;
+            } else {
+                item.source_path.clone()
+            }
+        } else if opt_cached.is_file() && !direct::is_gif(&item.source_path) {
+            opt_cached
+        } else {
+            item.source_path.clone()
+        };
+
+        let is_opt = play_target != item.source_path;
+        match direct::spawn(play_target.to_string_lossy().into_owned(), opts, animate) {
+            Ok((handle, rgb32_fallback)) => {
                 state.player = Some(handle);
                 if state.ui_built {
                     let _ = EnableWindow(state.pause_btn, true);
@@ -1140,10 +1202,28 @@ unsafe fn apply_item(state: &mut AppState, idx: usize, allow_anim: bool) {
                     set_text(state.pause_btn, "Pause");
                     set_text(state.status_lbl, &format!("Original active: {}", item.name));
                 }
-                state.config.last_source = Some(item.source_path);
+                state.config.last_source = Some(item.source_path.clone());
                 state.config.last_asc = None;
                 state.config.last_mode = WallpaperMode::Original;
                 save_config(&state.config);
+
+                // Warn when a non-GIF video falls back to heavy RGB32 software decoding (300-500+ MB on 4K).
+                if rgb32_fallback && !is_opt && !direct::is_gif(&item.source_path) && state.ui_built {
+                    let msg = to_wide(&format!(
+                        "Your GPU doesn't have a hardware decoder for \"{}\", so it fell back to heavy RGB32 software decoding (can use 300-500+ MB RAM).\n\nOptimize it into a lightweight H.264 copy matching your screen ({tw}x{th})?",
+                        item.name
+                    ));
+                    let ans = MessageBoxW(
+                        Some(state.hwnd),
+                        PCWSTR(msg.as_ptr()),
+                        w!("High RAM Decoding Detected"),
+                        MB_YESNO | MB_ICONWARNING,
+                    );
+                    if ans == IDYES {
+                        stop_wallpaper(state);
+                        start_screen_opt(state, idx);
+                    }
+                }
             }
             Err(err) => {
                 if state.ui_built {
@@ -1377,10 +1457,11 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             mk_lbl(lbl, 36, y + 10, 224, 20, st.font_body, 0);
             mk_owner(w!(""), 264, y + 4, 178, 30, id);
         }
-        let toggle_rows_2: [(PCWSTR, isize, i32); 3] = [
-            (w!("Software video decoding (lower RAM commit)"), ID_SET_SW_DECODE, 468),
-            (w!("Play ASCII reveal animation on apply"), ID_SET_APPLY_ANIM, 506),
-            (w!("Blue desktop drag-selection box"), ID_SET_SELBOX, 544),
+        let toggle_rows_2: [(PCWSTR, isize, i32); 4] = [
+            (w!("Match monitor resolution (lower RAM)"), ID_SET_MATCH_RES, 468),
+            (w!("Software video decoding (lower RAM commit)"), ID_SET_SW_DECODE, 506),
+            (w!("Play ASCII reveal animation on apply"), ID_SET_APPLY_ANIM, 544),
+            (w!("Blue desktop drag-selection box"), ID_SET_SELBOX, 582),
         ];
         for (lbl, id, y) in toggle_rows_2 {
             mk_lbl(lbl, 36, y + 10, 340, 20, st.font_body, 0);
@@ -1388,10 +1469,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
 
         // Bottom actions
-        mk_owner(w!("Open Logs"), 24, 600, 92, 32, ID_SET_LOGS);
-        mk_owner(w!("Updates"), 126, 600, 86, 32, ID_SET_UPDATE_NOW);
-        mk_owner(w!("Cancel"), 268, 600, 86, 32, ID_SET_CANCEL);
-        mk_owner(w!("Save"), 366, 600, 90, 32, ID_SET_SAVE);
+        mk_owner(w!("Open Logs"), 24, 638, 92, 32, ID_SET_LOGS);
+        mk_owner(w!("Updates"), 126, 638, 86, 32, ID_SET_UPDATE_NOW);
+        mk_owner(w!("Cancel"), 268, 638, 86, 32, ID_SET_CANCEL);
+        mk_owner(w!("Save"), 366, 638, 90, 32, ID_SET_SAVE);
         return LRESULT(0);
     }
 
@@ -1420,9 +1501,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
 
             // Card 2: Playback & Desktop
-            let c2 = RECT { left: sc(20), top: sc(316), right: sc(458), bottom: sc(582) };
+            let c2 = RECT { left: sc(20), top: sc(316), right: sc(458), bottom: sc(620) };
             draw_round_box(hdc, c2, CLR_CARD, CLR_BORDER, sc(12));
-            for y in [354, 392, 430, 468, 506, 544] {
+            for y in [354, 392, 430, 468, 506, 544, 582] {
                 let d = RECT { left: sc(36), top: sc(y), right: sc(442), bottom: sc(y) + 1 };
                 FillRect(hdc, &d, div_br);
             }
@@ -1439,7 +1520,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let dpi = GetDpiForSystem() as i32;
             let sc = |v: i32| v * dpi / 96;
             let in_c1 = pt[0].y >= sc(90) && pt[0].y < sc(280);
-            let in_c2 = pt[0].y >= sc(316) && pt[0].y < sc(582);
+            let in_c2 = pt[0].y >= sc(316) && pt[0].y < sc(620);
             let cid = GetDlgCtrlID(ctrl) as isize;
             if in_c1 || in_c2 {
                 let _ = SetTextColor(hdc, COLORREF(CLR_TEXT));
@@ -1461,6 +1542,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_SET_BATTERY => draw_pill_toggle(dis, st.pause_on_battery, CLR_CARD),
                 ID_SET_FULLSCREEN => draw_pill_toggle(dis, st.pause_on_fullscreen, CLR_CARD),
                 ID_SET_CHECK_UPDATES => draw_pill_toggle(dis, st.check_updates, CLR_CARD),
+                ID_SET_MATCH_RES => draw_pill_toggle(dis, st.match_screen_res, CLR_CARD),
                 ID_SET_SW_DECODE => draw_pill_toggle(dis, st.sw_decode, CLR_CARD),
                 ID_SET_APPLY_ANIM => draw_pill_toggle(dis, st.apply_anim, CLR_CARD),
                 ID_SET_SELBOX => draw_pill_toggle(dis, st.selection_box, CLR_CARD),
@@ -1489,6 +1571,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_SET_BATTERY => flip(&mut st.pause_on_battery, id),
                 ID_SET_FULLSCREEN => flip(&mut st.pause_on_fullscreen, id),
                 ID_SET_CHECK_UPDATES => flip(&mut st.check_updates, id),
+                ID_SET_MATCH_RES => flip(&mut st.match_screen_res, id),
                 ID_SET_SW_DECODE => flip(&mut st.sw_decode, id),
                 ID_SET_APPLY_ANIM => flip(&mut st.apply_anim, id),
                 ID_SET_SELBOX => flip(&mut st.selection_box, id),
@@ -1542,6 +1625,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     app.config.sw_decode = st.sw_decode;
                     app.config.apply_anim = st.apply_anim;
                     app.config.check_updates = st.check_updates;
+                    app.config.match_screen_res = st.match_screen_res;
                     app.config.default_mode = if st.default_mode_idx == 0 {
                         WallpaperMode::Original
                     } else {
@@ -1613,7 +1697,7 @@ unsafe fn open_settings(state: &mut AppState) {
 
     let dpi = GetDpiForSystem() as i32;
     let w = 492 * dpi / 96;
-    let h = 688 * dpi / 96;
+    let h = 724 * dpi / 96;
     let mut pr = RECT::default();
     let _ = GetWindowRect(state.hwnd, &mut pr);
     let x = (pr.left + ((pr.right - pr.left) - w) / 2).max(16);
@@ -1630,6 +1714,7 @@ unsafe fn open_settings(state: &mut AppState) {
         sw_decode: state.config.sw_decode,
         apply_anim: state.config.apply_anim,
         check_updates: state.config.check_updates,
+        match_screen_res: state.config.match_screen_res,
         default_mode_idx: if state.config.default_mode == WallpaperMode::Original { 0 } else { 1 },
         brightness_idx: find_brightness_idx(state.config.brightness),
         opacity_idx: find_opacity_idx(state.config.opacity),
@@ -1931,11 +2016,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_PACK_PROGRESS => {
-            let frames = wparam.0 as u32;
-            state.progress_pct = ((frames % 250) * 100 / 250).max(5);
+            let val = wparam.0 as u32;
+            let is_opt = lparam.0 == 1;
+            state.progress_pct = if is_opt {
+                val.clamp(5, 95)
+            } else {
+                ((val % 250) * 100 / 250).max(5)
+            };
             if state.ui_built {
                 let _ = InvalidateRect(Some(state.progress_bar), None, false);
-                set_text(state.status_lbl, &format!("Converting... {frames} frames processed"));
+                if !is_opt {
+                    set_text(state.status_lbl, &format!("Converting... {val} frames processed"));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_OPT_DONE => {
+            let res = Box::from_raw(lparam.0 as *mut PackResult);
+            state.converting = false;
+            state.cancel_flag = None;
+            state.progress_pct = 0;
+            if state.ui_built {
+                let _ = ShowWindow(state.progress_bar, SW_HIDE);
+                let _ = ShowWindow(state.cancel_btn, SW_HIDE);
+                let _ = EnableWindow(state.apply_btn, true);
+                let _ = EnableWindow(state.add_btn, true);
+            }
+            match res.outcome {
+                Ok(_) => {
+                    if res.item_idx < state.library.len() {
+                        apply_item(state, res.item_idx, true);
+                    }
+                }
+                Err(err) => set_text(state.status_lbl, &format!("Optimization: {err}")),
             }
             LRESULT(0)
         }
