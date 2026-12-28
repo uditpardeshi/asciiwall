@@ -24,9 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{AppConfig, LiveOptions};
 use crate::pack::{Error, RAMP16};
 use crate::play::{
-    apply_window_opacity, compile_cached, desktop_window, glyph_atlas, has_shell_backdrop,
-    log_line, should_pause, sync_backdrop_overlay, trim_working_set, PausePolicy, PlayHandle,
-    SelectionTracker, ANIM_DURATION_SECS,
+    apply_window_opacity, compile_cached, desktop_icons_visible, desktop_window, glyph_atlas,
+    has_shell_backdrop, log_line, should_pause, sync_backdrop_overlay, trim_working_set,
+    PausePolicy, PlayHandle, SelectionTracker, ANIM_DURATION_SECS,
 };
 
 pub fn is_still_image(path: &Path) -> bool {
@@ -284,15 +284,24 @@ unsafe fn decode_still_bgra(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     res
 }
 
-/// Plays the 2.0s coarse-to-fine ASCII morph dissolving into a still image, then hands off
+/// Plays the coarse-to-fine ASCII morph dissolving into a still image, then hands off
 /// cleanly to Windows' native wallpaper API (0% CPU/GPU/RAM afterwards).
-pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) {
-    std::thread::spawn(move || {
+/// Returns a cancellable `PlayHandle` so rapid wallpaper switches never stack threads.
+pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) -> PlayHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
         unsafe {
             let Some((img_w, img_h, pixels)) = decode_still_bgra(&path) else {
-                let _ = set_still_wallpaper(&path);
+                if !stop_clone.load(Ordering::Relaxed) {
+                    let _ = set_still_wallpaper(&path);
+                }
                 return;
             };
+            if stop_clone.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let Ok((hwnd, _backdrop)) = desktop_window(width, height, alpha) else {
@@ -356,6 +365,9 @@ pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) 
             let mut msg = MSG::default();
             let mut native_set = false;
             loop {
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     DispatchMessageW(&msg);
                 }
@@ -375,11 +387,19 @@ pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) 
                 }
                 std::thread::sleep(Duration::from_millis(16));
             }
+            drop(target);
+            drop(cbuf);
+            drop(img_tex);
+            drop(_atlas_tex);
+            drop(ctx);
+            drop(swap);
+            drop(device);
             if IsWindow(Some(hwnd)).as_bool() {
                 let _ = DestroyWindow(hwnd);
             }
         }
     });
+    PlayHandle { stop, paused, thread: Some(thread) }
 }
 
 unsafe fn compile_direct(name: &str, entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>, Error> {
@@ -707,6 +727,7 @@ unsafe fn run_direct(
         let (mut width, mut height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let mut last_alpha = opts.alpha_byte();
         let mut last_brightness = opts.brightness_scale();
+        let mut last_icons_vis = desktop_icons_visible();
         let mut anim_start: Option<Instant> = None;
         let initial_anim_t = if animate { 0.0 } else { 1.0 };
         let hw_video = !opts.sw_decode.load(Ordering::Relaxed);
@@ -754,9 +775,14 @@ unsafe fn run_direct(
             }
 
             let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let icons_vis = desktop_icons_visible();
+            let icons_changed = icons_vis != last_icons_vis;
+            if icons_changed {
+                last_icons_vis = icons_vis;
+            }
             let backdrop_lost = backdrop.is_some_and(|b| !IsWindow(Some(b)).as_bool());
             let backdrop_appeared = backdrop.is_none() && has_shell_backdrop();
-            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared {
+            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared || icons_changed {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1079,6 +1105,16 @@ unsafe fn run_direct(
             }
         }
 
+        drop(anim_atlas);
+        drop(nv12_tex);
+        drop(sw_nv12);
+        drop(cpu_tex);
+        drop(reader);
+        drop(cbuf);
+        drop(target);
+        drop(ctx);
+        drop(swap);
+        drop(device);
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = DestroyWindow(hwnd);
         }

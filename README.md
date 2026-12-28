@@ -6,7 +6,7 @@ A lightweight, low-resource Windows live wallpaper app in Rust supporting **Orig
 
 - **Dual Playback Modes (Full Native Quality)**:
   - **Original (Direct Mode)**: Hardware-decoded video/GIF playback via Windows Media Foundation (`IMFSourceReader` + `IMFDXGIDeviceManager`) with `MF_LOW_LATENCY = 1` and `NV12` frames kept on the GPU, rendered with a D3D11 BT.709 shader. Muted, smoothly looped, aspect-scaled to fill the screen, and **100% original resolution** (no downscaling or lossy proxies). Falls back automatically to software `NV12` / `RGB32` when hardware decoding is unavailable.
-  - **ASCII (Dynamic 3D)**: Full-color `ASC2` format (16-level ASCII ramp + 12-bit RGB + 2×2 Bayer dithering, streamed frame-by-frame from disk) with real-time GPU Sobel edge detection (`|`, `-`, `/`, `\`), 3D surface-normal lighting, and 4-tap supersampled glyph filtering.
+  - **ASCII (Dynamic 3D)**: Full-color `ASC2` format (16-level ASCII ramp + 12-bit RGB + 2×2 Bayer dithering, streamed frame-by-frame from disk) with real-time GPU Sobel edge detection (`|`, `-`, `/`, `\`), 3D surface-normal lighting, 4-tap supersampled glyph filtering, and density-aware smoothing on dense 8K/16K/32K grids (bilinear color blending + continuous luminous base fill to eliminate dotted moiré).
   - **Still Images**: Plays the reveal animation briefly via built-in `gdiplus.dll`, then applies natively via `SystemParametersInfoW(SPI_SETDESKWALLPAPER)` with zero background process afterwards.
 - **Smooth `3.4s` ASCII Reveal Animation on Apply**:
   - Minimizes open windows cleanly (`Shell_TrayWnd` `MIN_ALL`) so you see the desktop reveal.
@@ -21,14 +21,17 @@ A lightweight, low-resource Windows live wallpaper app in Rust supporting **Orig
   - Custom transparent multi-size liquid-glass roller icon (`app.ico`: 16, 24, 32, 48, 64, 128, 256 px) embedded into `asciiwall.exe`, titlebars, Settings, tray, and shortcuts.
   - System tray icon (`Open asciiwall`, `Pause/Resume`, `Stop Wallpaper`, `Exit`); closing the window hides to tray, frees GDI UI resources, and trims working set.
 - **Live Settings** (apply immediately via `Arc<LiveOptions>` without restarting playback):
-  - **Startup & Power**: Start with Windows (minimized to tray), Restore last wallpaper on startup, Pause on battery power, Pause on fullscreen or maximized window.
+  - **Startup & Power**: Start with Windows (minimized to tray), Restore last wallpaper on startup, Pause on battery power, Pause on fullscreen or maximized window, Check for updates on startup.
   - **Playback & Desktop**: Default mode for new videos (`Original` / `ASCII`), Wallpaper brightness (`60%`–`140%`), Wallpaper opacity (`50%`–`100%`), Max frame rate (`Native`, `15`, `24`, `30`, `60` fps), Software video decoding (lower RAM commit), Play ASCII reveal animation on apply, Blue desktop drag-selection box.
-  - Quick **Open Logs** button pointing directly to `%LOCALAPPDATA%\asciiwall`.
+  - Quick **Open Logs** and **Updates** buttons in Settings.
+  - **Built-in GitHub Auto-Updater**: Uses Windows' built-in `curl.exe` (zero extra crates) to check `releases/latest`, prompt the user (Yes/No), download and verify the PE header (`MZ`), swap via a detached helper, and relaunch cleanly.
 - **Smart Desktop & Auto-Hide Taskbar Integration**:
   - Automatically adapts to Windows 10, Windows 11 (24H2/25H2 `Progman`/`WorkerW`), and non-topmost full-monitor desktop backdrop shells with zero hardcoded shell names or manual toggles.
   - Queries `SHAppBarMessage` (`ABM_GETSTATE` / `ABM_GETTASKBARPOS`) and leaves a clean hover edge strip on the taskbar side (always at least `1px` off exact full monitor height) so auto-hide taskbars reveal reliably on mouse hover.
   - Renders a smooth translucent blue drag-selection box on the desktop when native desktop icons are hidden or covered by a shell backdrop.
-  - Recovers automatically after Explorer restarts, sleep/wake, and display resolution changes.
+  - Single-instance Windows mutex prevents duplicate background processes from stacking wallpapers; cancellable still-image reveal handles ensure clean switching.
+  - Automatically detects whether native Windows desktop icons are visible (`SysListView32` under `Progman -> SHELLDLL_DefView`) and attaches strictly behind them when enabled.
+  - Recovers automatically after Explorer restarts, sleep/wake, desktop icon toggles, and display resolution changes.
 - **Fast Startup & Measured Resource Use (Windows 11 25H2)**:
   - **HLSL shader bytecode cache (`.cso`)**: Compiled shaders are cached under `%LOCALAPPDATA%\asciiwall\shaders\` (FNV-1a keyed), skipping runtime `D3DCompile` on warm launches.
   - **Lazy UI creation on `--autostart`**: Hidden tray window ready in **`59 ms`**; UI controls and GDI resources are built only when opened.
@@ -82,6 +85,7 @@ asciiwall play-direct <video>                     # Play Original video via Medi
 - `src/direct.rs` — Media Foundation + D3D11 `NV12` full-quality player (`MF_LOW_LATENCY`), ASCII-to-video reveal morph, and `gdiplus` still-image reveal + setter
 - `src/pack.rs` — Fast FFmpeg (`lanczos`) encoder (`ASC2`) and streaming `AscStream` reader
 - `src/play.rs` — Dynamic 3D ASCII D3D11 renderer, coarse-to-fine reveal shader, `.cso` shader cache, generic shell backdrop detection, auto-hide taskbar-safe bounds, `minimize_all_windows()`, and `SelectionTracker`
+- `src/updater.rs` — Zero-dependency GitHub release checker and self-updater (`curl.exe` + PE validation + detached swap/relaunch)
 - `app.ico` / `app.rc` / `build.rs` — Multi-size transparent icon (16–256 px) and Windows resource/manifest embedding
-- `installer.iss` — Inno Setup installer script (`v1.2.0`)
+- `installer.iss` — Inno Setup installer script (`v1.2.1`)
 - `.cargo/config.toml` — Static CRT configuration (`+crt-static`)

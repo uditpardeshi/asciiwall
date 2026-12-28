@@ -255,6 +255,12 @@ float3 evalFullAscii(float2 uv) {
     float gy = (hDL + 2.0 * hD + hDR) - (hUL + 2.0 * hU + hUR);
     float edgeMag = length(float2(gx, gy));
 
+    float cellPx = screen.x / float(grid.x);
+    // Smoothness factor ramps up on ultra-dense grids (8K/16K/32K where cellPx approaches 1-3 px)
+    // to eliminate black dotted moire gaps while keeping distinct letters on lower presets.
+    float ultra = saturate((4.4 - cellPx) / 2.8);
+    float dense32k = saturate((2.6 - cellPx) / 1.4);
+
     uint glyph = ch;
     if (max_ramp > 10.0 && edgeMag > 0.34 && h > 0.08) {
         float ax = abs(gy);
@@ -270,9 +276,12 @@ float3 evalFullAscii(float2 uv) {
         }
     }
 
-    float3 normal = normalize(float3((hL - hR) * 2.4, (hU - hD) * 2.4, 0.58));
+    // Soften high-frequency sharpening on 32K so single-cell noise doesn't sparkle as dots.
+    float sharpAmt = lerp(0.40, 0.14, dense32k);
+    float normAmt = lerp(2.4, 1.35, dense32k);
+    float3 normal = normalize(float3((hL - hR) * normAmt, (hU - hD) * normAmt, 0.65));
     float avgN = 0.25 * (hL + hR + hU + hD);
-    float hSharp = saturate(h + (h - avgN) * 0.40);
+    float hSharp = saturate(h + (h - avgN) * sharpAmt);
 
     float3 keyDir = normalize(float3(-0.40, -0.50, 0.77));
     float3 halfVec = normalize(keyDir + float3(0.0, 0.0, 1.0));
@@ -280,18 +289,44 @@ float3 evalFullAscii(float2 uv) {
     float spec = pow(saturate(dot(normal, halfVec)), 18.0) * hSharp;
 
     float a = sampleGlyph(glyph, f);
-    a = smoothstep(0.05, 0.82, a);
+    a = smoothstep(lerp(0.05, 0.0, ultra), lerp(0.82, 0.65, ultra), a);
 
-    float cellPx = screen.x / float(grid.x);
-    float micro = saturate(1.0 - (cellPx - 1.5) / 4.5);
-    float fill = lerp(0.08, 0.52, micro) * (0.35 + 0.65 * hSharp);
+    // Bilinearly blend neighboring cell colors on ultra-dense grids to remove pixel checkerboard dots.
+    float3 baseCol;
+    if (color_mode == 1) {
+        float3 colC = unpackColor(raw);
+        if (ultra > 0.01) {
+            float2 bf = g - 0.5;
+            int2 p0 = clamp(int2(floor(bf)), int2(0, 0), int2(grid) - 1);
+            int2 p1 = min(p0 + 1, int2(grid) - 1);
+            float2 w = frac(bf);
+            float3 c00 = unpackColor(cells.Load(int3(p0.x, p0.y, 0)));
+            float3 c10 = unpackColor(cells.Load(int3(p1.x, p0.y, 0)));
+            float3 c01 = unpackColor(cells.Load(int3(p0.x, p1.y, 0)));
+            float3 c11 = unpackColor(cells.Load(int3(p1.x, p1.y, 0)));
+            float3 colSmooth = lerp(lerp(c00, c10, w.x), lerp(c01, c11, w.x), w.y);
+            baseCol = lerp(colC, colSmooth, ultra * 0.85);
+        } else {
+            baseCol = colC;
+        }
+    } else {
+        baseCol = color;
+    }
+    float3 cleanCol = pow(max(baseCol, 0.0001), 0.90);
 
-    float3 baseCol = color_mode == 1 ? unpackColor(raw) : color;
-    float3 cleanCol = pow(max(baseCol, 0.0001), 0.88);
+    // Continuous luminous base fill prevents black holes between sub-pixel glyphs at 16K/32K
+    // while keeping crisp etched ASCII stroke texture & directional edge highlights on top.
+    float hSmooth = lerp(hSharp, 0.65 * hSharp + 0.35 * avgN, dense32k);
+    float fillStrength = lerp(0.08, 0.86, ultra);
+    float fill = fillStrength * (0.28 + 0.72 * hSmooth);
+    float glyphWeight = lerp(1.18, 0.34, dense32k);
+    float shade = lerp(0.64 + 0.60 * diff, 0.82 + 0.32 * diff, dense32k);
+    float specAmt = lerp(0.48, 0.22, dense32k);
+    float3 litCol = lerp(cleanCol, float3(1.0, 1.0, 1.0), spec * lerp(0.42, 0.20, dense32k));
 
-    float shade = 0.64 + 0.60 * diff;
-    float3 litCol = lerp(cleanCol, float3(1.0, 1.0, 1.0), spec * 0.42);
-    return (litCol * (a * shade * 1.18 + spec * a * 0.48) + cleanCol * fill) * brightness;
+    float edgeBoost = lerp(1.0, 1.0 + saturate(edgeMag) * 0.28, dense32k);
+    float3 asciiRgb = litCol * (a * shade * glyphWeight + spec * a * specAmt) + cleanCol * fill;
+    return asciiRgb * edgeBoost * brightness;
 }
 
 float4 ps(float4 p : SV_Position) : SV_Target {
@@ -350,9 +385,24 @@ unsafe fn is_shell_class(cls: &str) -> bool {
     )
 }
 
+pub unsafe fn desktop_icons_visible() -> bool {
+    if let Ok(prog) = FindWindowW(w!("Progman"), None) {
+        if let Ok(defv) = FindWindowExW(Some(prog), None, w!("SHELLDLL_DefView"), None) {
+            if let Ok(lv) = FindWindowExW(Some(defv), None, w!("SysListView32"), None) {
+                return IsWindowVisible(lv).as_bool();
+            }
+        }
+    }
+    false
+}
+
 /// Generically finds any non-topmost full-monitor desktop backdrop window sitting immediately
 /// above Progman so third-party desktop shells work automatically with no hardcoded names.
+/// Skips when native Windows desktop icons are visible so icons are never covered.
 unsafe fn find_shell_backdrop() -> Option<HWND> {
+    if desktop_icons_visible() {
+        return None;
+    }
     let progman = FindWindowW(w!("Progman"), None).ok()?;
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let sh = GetSystemMetrics(SM_CYSCREEN);
@@ -1069,6 +1119,7 @@ unsafe fn run(
     let (cols, rows) = (stream.cols as u32, stream.rows as u32);
     let mut last_alpha = opts.alpha_byte();
     let mut last_brightness = opts.brightness_scale();
+    let mut last_icons_vis = desktop_icons_visible();
     let mut anim_start: Option<Instant> = None;
     let initial_anim_t = if animate { 0.0 } else { 1.0 };
     let (mut hwnd, mut backdrop) = desktop_window(width, height, last_alpha)?;
@@ -1102,11 +1153,16 @@ unsafe fn run(
                 apply_window_opacity(hwnd, alpha_now);
             }
 
-            // Automatically recover from Explorer restart, display change, or shell backdrop change.
+            // Automatically recover from Explorer restart, display change, shell backdrop change, or desktop icon toggle.
             let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let icons_vis = desktop_icons_visible();
+            let icons_changed = icons_vis != last_icons_vis;
+            if icons_changed {
+                last_icons_vis = icons_vis;
+            }
             let backdrop_lost = backdrop.is_some_and(|b| !IsWindow(Some(b)).as_bool());
             let backdrop_appeared = backdrop.is_none() && has_shell_backdrop();
-            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared {
+            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared || icons_changed {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1230,6 +1286,12 @@ unsafe fn run(
         }
     })();
 
+    drop(target);
+    drop(cell_tex);
+    drop(cbuffer);
+    drop(ctx);
+    drop(swap);
+    drop(_device);
     if IsWindow(Some(hwnd)).as_bool() {
         let _ = DestroyWindow(hwnd);
     }

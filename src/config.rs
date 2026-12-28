@@ -45,6 +45,7 @@ pub struct AppConfig {
     pub selection_box: bool,
     pub sw_decode: bool,
     pub apply_anim: bool,
+    pub check_updates: bool,
     pub opacity: u8,
     pub brightness: u8,
     pub fps_cap: u16,
@@ -65,6 +66,7 @@ impl Default for AppConfig {
             selection_box: true,
             sw_decode: false,
             apply_anim: true,
+            check_updates: true,
             opacity: 100,
             brightness: 100,
             fps_cap: 0,
@@ -169,6 +171,7 @@ pub fn load_config() -> AppConfig {
             "selection_box" => cfg.selection_box = v != "0",
             "sw_decode" => cfg.sw_decode = v == "1",
             "apply_anim" => cfg.apply_anim = v != "0",
+            "check_updates" => cfg.check_updates = v != "0",
             "opacity" => cfg.opacity = v.parse::<u8>().unwrap_or(100).clamp(30, 100),
             "brightness" => cfg.brightness = v.parse::<u8>().unwrap_or(100).clamp(40, 160),
             "fps_cap" => cfg.fps_cap = v.parse::<u16>().unwrap_or(0),
@@ -192,6 +195,7 @@ pub fn save_config(cfg: &AppConfig) {
     out.push_str(&format!("selection_box={}\n", u8::from(cfg.selection_box)));
     out.push_str(&format!("sw_decode={}\n", u8::from(cfg.sw_decode)));
     out.push_str(&format!("apply_anim={}\n", u8::from(cfg.apply_anim)));
+    out.push_str(&format!("check_updates={}\n", u8::from(cfg.check_updates)));
     out.push_str(&format!("opacity={}\n", cfg.opacity.clamp(30, 100)));
     out.push_str(&format!("brightness={}\n", cfg.brightness.clamp(40, 160)));
     out.push_str(&format!("fps_cap={}\n", cfg.fps_cap));

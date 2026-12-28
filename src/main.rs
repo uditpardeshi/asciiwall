@@ -9,6 +9,8 @@ mod pack;
 mod play;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod updater;
 
 const USAGE: &str = "usage:
   asciiwall                                        (open UI on Windows)

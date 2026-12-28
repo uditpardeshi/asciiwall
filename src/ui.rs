@@ -39,6 +39,7 @@ use crate::config::{
 use crate::direct;
 use crate::pack::{self, Error};
 use crate::play::{self, PlayHandle};
+use crate::updater::{self, UpdateInfo};
 
 const ID_LIST: isize = 101;
 const ID_ADD_BTN: isize = 102;
@@ -80,11 +81,16 @@ const ID_SET_SAVE: isize = 313;
 const ID_SET_TITLE: isize = 314;
 const ID_SET_SW_DECODE: isize = 315;
 const ID_SET_APPLY_ANIM: isize = 316;
+const ID_SET_CHECK_UPDATES: isize = 317;
+const ID_SET_UPDATE_NOW: isize = 318;
 
 const WM_PACK_PROGRESS: u32 = WM_APP + 1;
 const WM_PACK_DONE: u32 = WM_APP + 2;
 const WM_TRAY: u32 = WM_APP + 3;
 const WM_DROPDOWN_PICK: u32 = WM_APP + 4;
+const WM_SHOW_EXISTING: u32 = WM_APP + 10;
+const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 11;
+const WM_UPDATE_INSTALL_DONE: u32 = WM_APP + 12;
 
 const CLR_BG: u32 = 0x001E_1C1C;          // #1C1C1E macOS dark window base
 const CLR_SIDEBAR: u32 = 0x0025_2222;     // #222225 macOS sidebar surface
@@ -167,6 +173,7 @@ struct SettingsState {
     selection_box: bool,
     sw_decode: bool,
     apply_anim: bool,
+    check_updates: bool,
     default_mode_idx: usize,
     brightness_idx: usize,
     opacity_idx: usize,
@@ -1094,7 +1101,7 @@ unsafe fn apply_item(state: &mut AppState, idx: usize, allow_anim: bool) {
         if animate {
             let br = state.live_opts.brightness_scale();
             let alpha = state.live_opts.alpha_byte();
-            direct::spawn_still_reveal(item.source_path.clone(), br, alpha);
+            state.player = Some(direct::spawn_still_reveal(item.source_path.clone(), br, alpha));
             state.config.last_source = Some(item.source_path);
             state.config.last_mode = WallpaperMode::Original;
             save_config(&state.config);
@@ -1261,6 +1268,20 @@ unsafe fn on_add_wallpaper(state: &mut AppState) {
     apply_item(state, new_idx, true);
 }
 
+unsafe fn spawn_update_check(hwnd: HWND, manual: bool) {
+    let hwnd_val = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let res = updater::check_for_update();
+        let payload = Box::into_raw(Box::new((manual, res)));
+        let _ = PostMessageW(
+            Some(HWND(hwnd_val as *mut _)),
+            WM_UPDATE_CHECK_DONE,
+            WPARAM(0),
+            LPARAM(payload as isize),
+        );
+    });
+}
+
 unsafe fn find_brightness_idx(v: u8) -> usize {
     BRIGHTNESS_OPTS.iter().position(|(_, x)| *x == v).unwrap_or(2)
 }
@@ -1331,34 +1352,35 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         mk_lbl(w!("Changes apply immediately to active wallpapers."), 24, 42, 420, 18, st.font_body, 0);
 
         mk_lbl(w!("STARTUP & POWER"), 28, 70, 240, 18, st.font_section, 0);
-        // 4 toggle rows inside Card 1 (y=90, h=152 -> 38px per row)
-        let toggle_rows_1: [(PCWSTR, isize, i32); 4] = [
+        // 5 toggle rows inside Card 1 (y=90, h=190 -> 38px per row)
+        let toggle_rows_1: [(PCWSTR, isize, i32); 5] = [
             (w!("Start with Windows (minimized to tray)"), ID_SET_AUTOSTART, 90),
             (w!("Restore last wallpaper on startup"), ID_SET_RESTORE, 128),
             (w!("Pause on battery power"), ID_SET_BATTERY, 166),
             (w!("Pause on fullscreen or maximized window"), ID_SET_FULLSCREEN, 204),
+            (w!("Check for updates on startup"), ID_SET_CHECK_UPDATES, 242),
         ];
         for (lbl, id, y) in toggle_rows_1 {
             mk_lbl(lbl, 36, y + 10, 340, 20, st.font_body, 0);
             mk_owner(w!(""), 396, y + 6, 46, 26, id);
         }
 
-        mk_lbl(w!("PLAYBACK & DESKTOP"), 28, 258, 240, 18, st.font_section, 0);
-        // 4 dropdown rows + 2 toggle rows inside Card 2 (y=278, h=228 -> 38px per row)
+        mk_lbl(w!("PLAYBACK & DESKTOP"), 28, 296, 240, 18, st.font_section, 0);
+        // 4 dropdown rows + 3 toggle rows inside Card 2 (y=316, h=266 -> 38px per row)
         let dd_rows: [(PCWSTR, isize, i32); 4] = [
-            (w!("Default mode for new videos"), ID_SET_DEF_MODE, 278),
-            (w!("Wallpaper brightness"), ID_SET_BRIGHTNESS, 316),
-            (w!("Wallpaper opacity"), ID_SET_OPACITY, 354),
-            (w!("Max frame rate"), ID_SET_FPS_CAP, 392),
+            (w!("Default mode for new videos"), ID_SET_DEF_MODE, 316),
+            (w!("Wallpaper brightness"), ID_SET_BRIGHTNESS, 354),
+            (w!("Wallpaper opacity"), ID_SET_OPACITY, 392),
+            (w!("Max frame rate"), ID_SET_FPS_CAP, 430),
         ];
         for (lbl, id, y) in dd_rows {
             mk_lbl(lbl, 36, y + 10, 224, 20, st.font_body, 0);
             mk_owner(w!(""), 264, y + 4, 178, 30, id);
         }
         let toggle_rows_2: [(PCWSTR, isize, i32); 3] = [
-            (w!("Software video decoding (lower RAM commit)"), ID_SET_SW_DECODE, 430),
-            (w!("Play ASCII reveal animation on apply"), ID_SET_APPLY_ANIM, 468),
-            (w!("Blue desktop drag-selection box"), ID_SET_SELBOX, 506),
+            (w!("Software video decoding (lower RAM commit)"), ID_SET_SW_DECODE, 468),
+            (w!("Play ASCII reveal animation on apply"), ID_SET_APPLY_ANIM, 506),
+            (w!("Blue desktop drag-selection box"), ID_SET_SELBOX, 544),
         ];
         for (lbl, id, y) in toggle_rows_2 {
             mk_lbl(lbl, 36, y + 10, 340, 20, st.font_body, 0);
@@ -1366,9 +1388,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
 
         // Bottom actions
-        mk_owner(w!("Open Logs"), 24, 562, 96, 32, ID_SET_LOGS);
-        mk_owner(w!("Cancel"), 266, 562, 88, 32, ID_SET_CANCEL);
-        mk_owner(w!("Save"), 366, 562, 90, 32, ID_SET_SAVE);
+        mk_owner(w!("Open Logs"), 24, 600, 92, 32, ID_SET_LOGS);
+        mk_owner(w!("Updates"), 126, 600, 86, 32, ID_SET_UPDATE_NOW);
+        mk_owner(w!("Cancel"), 268, 600, 86, 32, ID_SET_CANCEL);
+        mk_owner(w!("Save"), 366, 600, 90, 32, ID_SET_SAVE);
         return LRESULT(0);
     }
 
@@ -1388,18 +1411,18 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             FillRect(hdc, &rc, st.brush_bg);
 
             // Card 1: Startup & Power
-            let c1 = RECT { left: sc(20), top: sc(90), right: sc(458), bottom: sc(242) };
+            let c1 = RECT { left: sc(20), top: sc(90), right: sc(458), bottom: sc(280) };
             draw_round_box(hdc, c1, CLR_CARD, CLR_BORDER, sc(12));
             let div_br = CreateSolidBrush(COLORREF(CLR_BORDER));
-            for y in [128, 166, 204] {
+            for y in [128, 166, 204, 242] {
                 let d = RECT { left: sc(36), top: sc(y), right: sc(442), bottom: sc(y) + 1 };
                 FillRect(hdc, &d, div_br);
             }
 
             // Card 2: Playback & Desktop
-            let c2 = RECT { left: sc(20), top: sc(278), right: sc(458), bottom: sc(544) };
+            let c2 = RECT { left: sc(20), top: sc(316), right: sc(458), bottom: sc(582) };
             draw_round_box(hdc, c2, CLR_CARD, CLR_BORDER, sc(12));
-            for y in [316, 354, 392, 430, 468, 506] {
+            for y in [354, 392, 430, 468, 506, 544] {
                 let d = RECT { left: sc(36), top: sc(y), right: sc(442), bottom: sc(y) + 1 };
                 FillRect(hdc, &d, div_br);
             }
@@ -1415,8 +1438,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             MapWindowPoints(None, Some(hwnd), &mut pt);
             let dpi = GetDpiForSystem() as i32;
             let sc = |v: i32| v * dpi / 96;
-            let in_c1 = pt[0].y >= sc(90) && pt[0].y < sc(242);
-            let in_c2 = pt[0].y >= sc(278) && pt[0].y < sc(544);
+            let in_c1 = pt[0].y >= sc(90) && pt[0].y < sc(280);
+            let in_c2 = pt[0].y >= sc(316) && pt[0].y < sc(582);
             let cid = GetDlgCtrlID(ctrl) as isize;
             if in_c1 || in_c2 {
                 let _ = SetTextColor(hdc, COLORREF(CLR_TEXT));
@@ -1437,6 +1460,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_SET_RESTORE => draw_pill_toggle(dis, st.restore_on_startup, CLR_CARD),
                 ID_SET_BATTERY => draw_pill_toggle(dis, st.pause_on_battery, CLR_CARD),
                 ID_SET_FULLSCREEN => draw_pill_toggle(dis, st.pause_on_fullscreen, CLR_CARD),
+                ID_SET_CHECK_UPDATES => draw_pill_toggle(dis, st.check_updates, CLR_CARD),
                 ID_SET_SW_DECODE => draw_pill_toggle(dis, st.sw_decode, CLR_CARD),
                 ID_SET_APPLY_ANIM => draw_pill_toggle(dis, st.apply_anim, CLR_CARD),
                 ID_SET_SELBOX => draw_pill_toggle(dis, st.selection_box, CLR_CARD),
@@ -1445,7 +1469,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_SET_OPACITY => draw_dropdown_button(dis, OPACITY_OPTS[st.opacity_idx].0, st.font_body, CLR_CARD),
                 ID_SET_FPS_CAP => draw_dropdown_button(dis, FPS_CAP_OPTS[st.fps_cap_idx].0, st.font_body, CLR_CARD),
                 ID_SET_SAVE => draw_pill_button(dis, CLR_BG, CLR_ACCENT, CLR_ACCENT, CLR_TEXT, st.font_body, 12 * dpi / 96),
-                ID_SET_CANCEL | ID_SET_LOGS => draw_pill_button(dis, CLR_BG, CLR_BTN, CLR_BORDER, CLR_TEXT, st.font_body, 12 * dpi / 96),
+                ID_SET_CANCEL | ID_SET_LOGS | ID_SET_UPDATE_NOW => draw_pill_button(dis, CLR_BG, CLR_BTN, CLR_BORDER, CLR_TEXT, st.font_body, 12 * dpi / 96),
                 _ => {}
             }
             LRESULT(1)
@@ -1464,6 +1488,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_SET_RESTORE => flip(&mut st.restore_on_startup, id),
                 ID_SET_BATTERY => flip(&mut st.pause_on_battery, id),
                 ID_SET_FULLSCREEN => flip(&mut st.pause_on_fullscreen, id),
+                ID_SET_CHECK_UPDATES => flip(&mut st.check_updates, id),
                 ID_SET_SW_DECODE => flip(&mut st.sw_decode, id),
                 ID_SET_APPLY_ANIM => flip(&mut st.apply_anim, id),
                 ID_SET_SELBOX => flip(&mut st.selection_box, id),
@@ -1501,6 +1526,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         SW_SHOWNORMAL,
                     );
                 }
+                ID_SET_UPDATE_NOW => {
+                    set_text(app.status_lbl, "Checking GitHub for updates...");
+                    spawn_update_check(app.hwnd, true);
+                }
                 ID_SET_CANCEL => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1512,6 +1541,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     app.config.selection_box = st.selection_box;
                     app.config.sw_decode = st.sw_decode;
                     app.config.apply_anim = st.apply_anim;
+                    app.config.check_updates = st.check_updates;
                     app.config.default_mode = if st.default_mode_idx == 0 {
                         WallpaperMode::Original
                     } else {
@@ -1583,7 +1613,7 @@ unsafe fn open_settings(state: &mut AppState) {
 
     let dpi = GetDpiForSystem() as i32;
     let w = 492 * dpi / 96;
-    let h = 650 * dpi / 96;
+    let h = 688 * dpi / 96;
     let mut pr = RECT::default();
     let _ = GetWindowRect(state.hwnd, &mut pr);
     let x = (pr.left + ((pr.right - pr.left) - w) / 2).max(16);
@@ -1599,6 +1629,7 @@ unsafe fn open_settings(state: &mut AppState) {
         selection_box: state.config.selection_box,
         sw_decode: state.config.sw_decode,
         apply_anim: state.config.apply_anim,
+        check_updates: state.config.check_updates,
         default_mode_idx: if state.config.default_mode == WallpaperMode::Original { 0 } else { 1 },
         brightness_idx: find_brightness_idx(state.config.brightness),
         opacity_idx: find_opacity_idx(state.config.opacity),
@@ -1940,6 +1971,96 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_UPDATE_CHECK_DONE => {
+            let boxed = Box::from_raw(lparam.0 as *mut (bool, Result<Option<UpdateInfo>, String>));
+            let (manual, res) = *boxed;
+            match res {
+                Ok(Some(info)) => {
+                    let msg = to_wide(&format!(
+                        "asciiwall {} is available (you have v{}).\n\nDownload and install it now?",
+                        info.version,
+                        updater::CURRENT_VERSION
+                    ));
+                    let ans = MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(msg.as_ptr()),
+                        w!("Update Available"),
+                        MB_YESNO | MB_ICONINFORMATION,
+                    );
+                    if ans == IDYES {
+                        if state.ui_built {
+                            set_text(state.status_lbl, &format!("Downloading {}...", info.version));
+                        }
+                        let hwnd_val = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let dl = updater::download_and_launch_update(&info);
+                            let payload = Box::into_raw(Box::new(dl));
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_val as *mut _)),
+                                WM_UPDATE_INSTALL_DONE,
+                                WPARAM(0),
+                                LPARAM(payload as isize),
+                            );
+                        });
+                    }
+                }
+                Ok(None) => {
+                    if manual {
+                        let msg = to_wide(&format!(
+                            "You're up to date!\n\nCurrent version: v{}",
+                            updater::CURRENT_VERSION
+                        ));
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(msg.as_ptr()),
+                            w!("asciiwall Updater"),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                        set_text(state.status_lbl, "Up to date.");
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        let msg = to_wide(&format!("Update check failed: {err}"));
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(msg.as_ptr()),
+                            w!("asciiwall Updater"),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                        set_text(state.status_lbl, &format!("Update check failed: {err}"));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE_INSTALL_DONE => {
+            let res = Box::from_raw(lparam.0 as *mut Result<(), String>);
+            match *res {
+                Ok(()) => {
+                    stop_wallpaper(state);
+                    remove_tray_icon(state);
+                    let _ = DestroyWindow(hwnd);
+                }
+                Err(err) => {
+                    let msg = to_wide(&format!("Update failed: {err}"));
+                    let _ = MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(msg.as_ptr()),
+                        w!("asciiwall Updater"),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                    if state.ui_built {
+                        set_text(state.status_lbl, &format!("Update failed: {err}"));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SHOW_EXISTING => {
+            open_main_window(state);
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let _ = ShowWindow(hwnd, SW_HIDE);
             if !state.settings_hwnd.is_invalid() && IsWindow(Some(state.settings_hwnd)).as_bool() {
@@ -1970,6 +2091,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 pub fn run_app(autostart: bool) -> Result<(), Error> {
     unsafe {
+        // Single-instance guard: prevents duplicate background processes stacking wallpapers.
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                lp_mutex_attributes: *const std::ffi::c_void,
+                b_initial_owner: i32,
+                lp_name: *const u16,
+            ) -> HANDLE;
+        }
+        let mname = w!("Local\\asciiwall_single_instance");
+        let mutex = CreateMutexW(std::ptr::null(), 0, mname.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !autostart {
+                if let Ok(existing) = FindWindowW(w!("asciiwall_ui"), w!("asciiwall")) {
+                    let _ = PostMessageW(Some(existing), WM_SHOW_EXISTING, WPARAM(0), LPARAM(0));
+                }
+            }
+            if !mutex.is_invalid() {
+                let _ = CloseHandle(mutex);
+            }
+            return Ok(());
+        }
+        let _keep_mutex = mutex;
+
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -2056,6 +2201,9 @@ pub fn run_app(autostart: bool) -> Result<(), Error> {
         )?;
 
         let state = &mut *state_ptr;
+        if state.config.check_updates {
+            spawn_update_check(state.hwnd, false);
+        }
         if autostart {
             // Fast path: restore wallpaper immediately without building any hidden UI controls.
             if state.config.restore_on_startup {
