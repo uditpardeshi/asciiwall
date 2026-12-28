@@ -1,78 +1,65 @@
 # asciiwall
 
-A lightweight, low-resource Windows live wallpaper app in Rust supporting **Original Direct video/GIF playback**, **Dynamic 3D Full-Color ASCII**, and **Still Images**, with a cohesive Apple-inspired dark native Win32 UI, a smooth ASCII reveal animation, and a custom transparent app icon.
+A native Windows live wallpaper app written in Rust and Direct3D 11 (`v2.0.0`). Supports **Original video/GIF playback**, **Dynamic 3D Full-Color ASCII**, and **Still Images** behind your desktop icons — with honest, real-time memory reporting and **zero working-set trimming tricks**.
+
+## Honest Memory Expectations
+
+Previous versions called `SetProcessWorkingSetSize(-1, -1)` to make Task Manager's *Memory* column look tiny (`1–5 MB`) while real allocated memory (`Commit`) was `56–264 MB`. **`v2.0.0` removes all fake working-set trimming** and displays live **Commit MB**, **CPU %**, and the active decode path right inside the app window.
+
+| Mode / Profile | Real `Commit` (typical) | CPU (typical) | Trade-off |
+|---|---:|---:|---|
+| **Still Images** (`SPI_SETDESKWALLPAPER`) | **`0 MB`** | `0%` | Native Windows wallpaper; no background process after apply. |
+| **ASCII (`ASC2`, streamed from disk)** | **`~16–25 MB`** | `0–2%` | Genuinely under 50 MB on every Windows 10/11 PC. |
+| **Original — Balanced 720p (HW decode)** *(default)* | **`~45–65 MB`** | `0–2%` | Best default for laptops. Caps GPU decode pool size; varies by GPU driver. |
+| **Original — Ultra-Low RAM 540p (SW decode)** | **`~25–42 MB`** | `10–25%+` | Avoids the DXVA driver ring buffer completely at higher CPU cost. |
+| **Original — Full HD 1080p (HW decode)** | **`~75–110 MB`** | `1–5%` | Sharper video; GPU driver allocates 10–16 uncompressed `NV12` frames. |
+| **Original — Native / 4K (HW decode)** | **`~190–280 MB`** | `2–8%` | Unscaled source. One `3840×2160` `NV12` frame is `12.4 MB` × 12–16 driver buffers. |
+
+> **Why can't HW-decoded 1080p/4K stay under 50 MB?** Intel, AMD, and NVIDIA DXVA/D3D11VA drivers control the ring buffer of uncompressed decoded frames inside the process's commit/GPU pool. No user-space app can override that count without either lowering resolution or decoding in software on the CPU.
+>
+> **Note on first-time optimization:** When a video is larger than your selected profile (`720p` / `540p` / `1080p`), `asciiwall` optimizes it **once** into `%LOCALAPPDATA%\asciiwall\screen_cache\` (256 MB LRU cap) using Windows' built-in Media Foundation H.264 encoder — no `ffmpeg.exe` needed. That one-time transcode briefly peaks higher in RAM/CPU before dropping to the steady-state numbers above.
 
 ## Features
 
-- **Dual Playback Modes (Full Native Quality)**:
-  - **Original (Direct Mode)**: Hardware-decoded video/GIF playback via Windows Media Foundation (`IMFSourceReader` + `IMFDXGIDeviceManager`) with `MF_LOW_LATENCY = 1` and `NV12` frames kept on the GPU, rendered with a D3D11 BT.709 shader. Muted, smoothly looped, aspect-scaled to fill the screen, and **100% original resolution** (no downscaling or lossy proxies). Falls back automatically to software `NV12` / `RGB32` when hardware decoding is unavailable.
-  - **ASCII (Dynamic 3D)**: Full-color `ASC2` format (16-level ASCII ramp + 12-bit RGB + 2×2 Bayer dithering, streamed frame-by-frame from disk) with real-time GPU Sobel edge detection (`|`, `-`, `/`, `\`), 3D surface-normal lighting, 4-tap supersampled glyph filtering, and density-aware smoothing on dense 8K/16K/32K grids (bilinear color blending + continuous luminous base fill to eliminate dotted moiré).
-  - **Still Images**: Plays the reveal animation briefly via built-in `gdiplus.dll`, then applies natively via `SystemParametersInfoW(SPI_SETDESKWALLPAPER)` with zero background process afterwards.
-- **Smooth `3.4s` ASCII Reveal Animation on Apply**:
-  - Minimizes open windows cleanly (`Shell_TrayWnd` `MIN_ALL`) so you see the desktop reveal.
-  - Plays a gentle ease-in-out **`3.4s`** coarse-to-fine shrinking-letters ASCII animation on `Apply`, `+ Add`, and `--autostart` across **all 3 modes**:
-    - **ASCII**: Shrinks giant colored letters smoothly into the full 3D Sobel-lit ASCII grid while video plays live.
-    - **Original & Still Images**: Renders live frames through a temporary glyph atlas from `34` giant letters up to `280` fine letters, dissolving seamlessly into the crisp full-quality image/video (atlas GPU texture freed immediately afterward for zero ongoing overhead).
-  - Can be toggled anytime in **Settings**. Live color-tint tweaks stay instant without minimizing windows.
-- **Full Apple-Style Dark Native Win32 UI**:
-  - Library sidebar (`Wallpapers`) with `+ Add` / `Remove`, detail pane with `Mode`, `Quality` & `Color` (ASCII mode), `Apply`, `Pause`, `Stop`, custom dark rounded progress bar + `Cancel`, and `Settings`.
-  - Custom owner-drawn dark rounded dropdowns with floating popup lists (`#0A84FF` highlight, checkmark, keyboard navigation via `Up`/`Down`/`Enter`/`Esc`).
-  - Redesigned dark **Settings** dialog with macOS inset grouped cards, pill toggle switches, and live-updating controls.
-  - Custom transparent multi-size liquid-glass roller icon (`app.ico`: 16, 24, 32, 48, 64, 128, 256 px) embedded into `asciiwall.exe`, titlebars, Settings, tray, and shortcuts.
-  - System tray icon (`Open asciiwall`, `Pause/Resume`, `Stop Wallpaper`, `Exit`); closing the window hides to tray, frees GDI UI resources, and trims working set.
-- **Live Settings** (apply immediately via `Arc<LiveOptions>` without restarting playback):
-  - **Startup & Power**: Start with Windows (minimized to tray), Restore last wallpaper on startup, Pause on battery power, Pause on fullscreen or maximized window, Check for updates on startup.
-  - **Playback & Desktop**: Default mode for new videos (`Original` / `ASCII`), Wallpaper brightness (`60%`–`140%`), Wallpaper opacity (`50%`–`100%`), Max frame rate (`Native`, `15`, `24`, `30`, `60` fps), Match monitor resolution (lower RAM), Software video decoding (lower RAM commit), Play ASCII reveal animation on apply, Blue desktop drag-selection box.
-  - Quick **Open Logs** and **Updates** buttons in Settings.
-  - **Built-in GitHub Auto-Updater**: Uses Windows' built-in `curl.exe` (zero extra crates) to check `releases/latest`, prompt the user (Yes/No), download and verify the PE header (`MZ`), swap via a detached helper, and relaunch cleanly.
-- **Smart Desktop & Auto-Hide Taskbar Integration**:
-  - Automatically adapts to Windows 10, Windows 11 (24H2/25H2 `Progman`/`WorkerW`), and non-topmost full-monitor desktop backdrop shells with zero hardcoded shell names or manual toggles.
-  - Queries `SHAppBarMessage` (`ABM_GETSTATE` / `ABM_GETTASKBARPOS`) and leaves a clean hover edge strip on the taskbar side (always at least `1px` off exact full monitor height) so auto-hide taskbars reveal reliably on mouse hover.
-  - Renders a smooth translucent blue drag-selection box on the desktop when native desktop icons are hidden or covered by a shell backdrop.
-  - Single-instance Windows mutex prevents duplicate background processes from stacking wallpapers; cancellable still-image reveal handles ensure clean switching.
-  - Automatically detects whether native Windows desktop icons are visible (`SysListView32` under `Progman -> SHELLDLL_DefView`) and attaches strictly behind them when enabled.
-  - Recovers automatically after Explorer restarts, sleep/wake, desktop icon toggles, and display resolution changes.
-- **Fast Startup & Measured Resource Use (Windows 11 25H2)**:
-  - **HLSL shader bytecode cache (`.cso`)**: Compiled shaders are cached under `%LOCALAPPDATA%\asciiwall\shaders\` (FNV-1a keyed), skipping runtime `D3DCompile` on warm launches.
-  - **Lazy UI creation on `--autostart`**: Hidden tray window ready in **`59 ms`**; UI controls and GDI resources are built only when opened.
-
-| Mode | CPU | GPU | Working Set | Task Mgr Memory (`WorkingSetPrivate`) | Commit (`Private`) |
-|---|---:|---:|---:|---:|---:|
-| **Paused** (4K loaded, tray hidden) | `0%` | `0%` | `0.98 MB` | **`0.35 MB`** | `261.91 MB` |
-| **ASCII playing** (`ASC2`) | `0.98%` | `13%` | `17.95 MB` | **`4.71 MB`** | **`19.94 MB`** |
-| **Original 1080p** (full quality HW) | `4.30%` | `29%` | **`2.42 MB`** | **`0.77 MB`** | **`78.21 MB`** |
-| **Original 4K** (full quality HW, post-reveal) | `2.54%` | `33%` | **`9.10 MB`** | **`3.97 MB`** | **`193.19 MB`** |
-| **Still images** | `0%` | `0%` | `0 MB` | **`0 MB`** | `0 MB` |
-
-*(Task Manager's active Memory column stays under 20 MB in every mode. Commit size in Original mode reflects the GPU driver's DXVA reference buffer pool for full-resolution hardware decoding; toggling **Software video decoding** avoids that pool at higher CPU cost.)*
-
-- **Quality & Color Presets**:
-  - `Ultra Crisp 4K-Like (320x90 @ 20 fps)`, `8K-Like Detail (480x135 @ 24 fps)`, `16K-Like Ultra (640x180 @ 24 fps)`, `32K-Like Extreme (960x270 @ 24 fps)`, `Balanced`, `Smooth Motion`, `Low CPU`.
-  - `Original Video Colors (3D)` or live tint overrides (`Matrix Green`, `Amber`, `Cyan`, `Classic White`).
-
-## Installation (New PC)
-
-Download **`asciiwall-Setup.exe`** from [Releases](https://github.com/uditpardeshi/asciiwall/releases) and run it:
-- Installs to `C:\asciiwall` (falls back to `%LOCALAPPDATA%\Programs\asciiwall` if `C:\` is restricted) — no admin rights required.
-- Bundles `asciiwall.exe` (statically linked CRT + embedded multi-size icon), `app.ico`, `ffmpeg.exe`, and `FFMPEG_LICENSE.txt`.
-- Creates Start Menu and Desktop shortcuts using `app.ico`.
+- **Dual Modes + Still Images**:
+  - **Original Video / GIF**: Windows Media Foundation + D3D11 `NV12` shader with per-wallpaper quality/RAM profiles (`Balanced 720p`, `Ultra-Low RAM 540p`, `Full HD 1080p`, `Native Original`). Falls back to `SW NV12` / `RGB32` with an explicit warning if hardware decoding is unavailable.
+  - **Dynamic 3D ASCII (`ASC2`)**: Full-color 16-level ramp + 12-bit RGB + 2×2 Bayer dithering streamed from disk, real-time Sobel edge glyphs (`|`, `-`, `/`, `\`), 3D surface-normal lighting, and density-aware smoothing for dense grids. Honest grid presets (`Standard 320×90`, `Detailed 480×135`, `Dense 640×180`, `Ultra 960×270`, `Balanced 240×67`, `Smooth 240×67`, `Low CPU 160×45`).
+  - **Still Images**: Downscales oversized photos before the optional reveal animation, then hands off natively via `SPI_SETDESKWALLPAPER`.
+- **Standalone Portability**:
+  - **Original video & Still images** work 100% standalone by sharing just `asciiwall.exe` (uses Windows' built-in Media Foundation encoder, falling back to `ffmpeg.exe` when present).
+  - **ASCII conversion** of new videos requires `ffmpeg.exe` beside `asciiwall.exe` (or in `%USERPROFILE%\Documents\ffmpeg` / `PATH`). Pre-converted `.asc` files play without `ffmpeg.exe`.
+- **Apple-Inspired Native Dark Win32 UI**:
+  - Resizable window with drag-and-drop file support, duplicate detection, double-click to apply, and `Delete` confirmation.
+  - Live preview thumbnail card with media resolution/FPS/size specs and honest telemetry pill (`HW NV12 · Commit XX MB · CPU X.X%`).
+  - WCAG AA (≥ 4.5:1) dark color tokens (`#006FE6` accent with `#FFFFFF` text = `4.75:1`), hover states, visible keyboard focus rings, and multi-DPI (`GetDpiForWindow`) rounded floating dropdown popups.
+  - Compact 4-tab **Settings** window (`General`, `Playback`, `Storage`, `About`) that fits cleanly inside `1366×768` even at `150%` DPI.
+  - Built-in **Clear Video Cache** button, `ffmpeg.exe` status readout, and rate-limit-proof GitHub release update checker (`/releases/latest` redirect, PE header check, `.cmd` retry swap).
+- **Desktop Integration & Reliability**:
+  - Single-instance Windows mutex, tray icon (`Open`, `Pause/Resume`, `Stop`, `Exit`), and lazy `--autostart`.
+  - Attaches behind native desktop icons when visible and adapts automatically to non-topmost shell backdrops without cross-process window ownership.
+  - Drops `WS_EX_LAYERED` when opacity is `100%` to avoid an extra DWM redirection surface (`~8 MB` at 1080p, `~32 MB` at 4K).
+  - Auto-hide taskbar edge margin via throttled `SHAppBarMessage` cache (no per-frame Explorer IPC).
+  - Multi-monitor-aware fullscreen/maximized pause, battery pause, `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` recovery, Explorer restart recovery, atomic config/library writes, log rotation (`512 KB` / `256 KB`), and LRU cache pruning (`256 MB`).
+  - Optional `3.4s` ease-in-out shrinking-letters ASCII reveal animation on apply.
 
 ## Build From Source
+
+Requires Windows MSVC (run inside `VsDevCmd.bat -arch=amd64 -host_arch=amd64`):
 
 ```powershell
 cargo build --release
 ```
 
-On Windows MSVC (Visual Studio Build Tools), run inside `VsDevCmd.bat -arch=amd64 -host_arch=amd64` so `link.exe` and `rc.exe` are available.
-Output binary: `target\release\asciiwall.exe` (static CRT via `.cargo/config.toml`, embedded `app.ico` + `app.manifest` via `build.rs`).
-An Inno Setup script is also included at `installer.iss`.
+Output: `target\release\asciiwall.exe` (statically linked CRT via `.cargo/config.toml`, embedded `app.ico`, `PerMonitorV2` + `longPathAware` manifest, and Windows `VERSIONINFO` metadata via `build.rs`).
+
+For the Inno Setup installer, place `ffmpeg.exe` and `FFMPEG_LICENSE.txt` in `dist\` (optional) or pass `/DFFMPEG_DIR=path` to `ISCC.exe installer.iss`.
 
 ## CLI Usage
 
 ```powershell
 asciiwall                                         # Open UI
 asciiwall --autostart                             # Start hidden in tray & restore last wallpaper
-asciiwall pack <video> <out.asc> [cols rows fps]  # Convert video to ASC2
+asciiwall pack <video> <out.asc> [cols rows fps]  # Convert video to ASC2 (needs ffmpeg.exe)
 asciiwall play <file.asc>                         # Play ASCII wallpaper
 asciiwall play-direct <video>                     # Play Original video via Media Foundation
 ```
@@ -80,12 +67,11 @@ asciiwall play-direct <video>                     # Play Original video via Medi
 ## Project Structure
 
 - `src/main.rs` — Entry point, `--autostart`, and CLI/UI dispatch
-- `src/ui.rs` — Native Apple-style dark Win32 UI, custom dark dropdowns, pill toggles, Settings dialog, tray icon, and lazy autostart
-- `src/config.rs` — Persistent config, `LiveOptions` atomics, wallpaper library, shader cache path, and Windows Registry autostart
-- `src/direct.rs` — Media Foundation + D3D11 `NV12` full-quality player (`MF_LOW_LATENCY`), ASCII-to-video reveal morph, and `gdiplus` still-image reveal + setter
-- `src/pack.rs` — Fast FFmpeg (`lanczos`) encoder (`ASC2`) and streaming `AscStream` reader
-- `src/play.rs` — Dynamic 3D ASCII D3D11 renderer, coarse-to-fine reveal shader, `.cso` shader cache, generic shell backdrop detection, auto-hide taskbar-safe bounds, `minimize_all_windows()`, and `SelectionTracker`
-- `src/updater.rs` — Zero-dependency GitHub release checker and self-updater (`curl.exe` + PE validation + detached swap/relaunch)
-- `app.ico` / `app.rc` / `build.rs` — Multi-size transparent icon (16–256 px) and Windows resource/manifest embedding
-- `installer.iss` — Inno Setup installer script (`v1.2.2`)
-- `.cargo/config.toml` — Static CRT configuration (`+crt-static`)
+- `src/config.rs` — Atomic config/library I/O, `VideoProfile` enum, `LiveOptions`, cache stats & pruning, Windows autostart
+- `src/direct.rs` — Media Foundation + D3D11 player, standalone `IMFSinkWriter` downscaler, still-image downscale + setter, thumbnail & metadata probing, device-lost recovery
+- `src/pack.rs` — FFmpeg (`lanczos`) `ASC2` encoder with stderr reporting, `ffmpeg_available()`, and streaming `AscStream` reader
+- `src/play.rs` — Dynamic 3D ASCII D3D11 renderer, `.cso` shader cache, throttled `BackdropCache`, opaque non-layered window optimization, multi-monitor `should_pause()`, log rotation, and live path tracking
+- `src/ui.rs` — Resizable Apple-style dark Win32 UI, thumbnails, live `Commit`/`CPU` telemetry, drag-and-drop, hover & focus rings, multi-DPI rounded popups, and 4-tab Settings window
+- `src/updater.rs` — Rate-limit-proof GitHub Releases checker (`/releases/latest` redirect), PE verification, rotating `updater.log`, and `.cmd` retry swap helper
+- `build.rs` / `app.manifest` / `app.ico` — Multi-size icon, `PerMonitorV2` + `longPathAware` manifest, and Windows `VERSIONINFO` metadata
+- `installer.iss` — Portable Inno Setup script (per-user, no admin required, optional `ffmpeg` bundling)

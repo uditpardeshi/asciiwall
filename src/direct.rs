@@ -23,12 +23,16 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{screen_opt_cache_for, AppConfig, LiveOptions};
-use crate::pack::{find_ffmpeg, Error, RAMP16};
+use crate::config::{
+    prune_screen_cache, screen_opt_cache_for, AppConfig, LiveOptions, VideoProfile,
+    DEFAULT_SCREEN_CACHE_LIMIT_BYTES,
+};
+use crate::pack::{ffmpeg_available, find_ffmpeg, Error, RAMP16};
 use crate::play::{
     apply_window_opacity, compile_cached, desktop_icons_visible, desktop_window, glyph_atlas,
-    has_shell_backdrop, log_line, should_pause, sync_backdrop_overlay, trim_working_set,
-    PausePolicy, PlayHandle, SelectionTracker, ANIM_DURATION_SECS,
+    has_shell_backdrop, is_device_lost, log_line, set_active_path, should_pause,
+    show_wallpaper_window, BackdropCache, PausePolicy, PlayHandle, SelectionTracker,
+    ANIM_DURATION_SECS, PATH_HW_NV12, PATH_IDLE, PATH_RGB32, PATH_STILL, PATH_SW_NV12,
 };
 
 pub fn is_gif(path: &Path) -> bool {
@@ -46,12 +50,17 @@ pub fn monitor_aligned_size() -> (u32, u32) {
     }
 }
 
-/// Reads encoded video dimensions quickly via Media Foundation without decoding frames.
-pub fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
+/// Reads encoded video metadata quickly via Media Foundation without decoding frames.
+pub fn probe_media_info(path: &Path) -> Option<(u32, u32, f64, u64)> {
+    let bytes = std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0);
+    if is_still_image(path) {
+        let (w, h) = still_image_dimensions(path)?;
+        return Some((w, h, 0.0, bytes));
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let started = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
-        let res = (|| -> Option<(u32, u32)> {
+        let res = (|| -> Option<(u32, u32, f64, u64)> {
             if !started {
                 return None;
             }
@@ -66,7 +75,11 @@ pub fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
                 .ok()?;
             let sz = mt.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
             let (w, h) = ((sz >> 32) as u32, (sz & 0xFFFF_FFFF) as u32);
-            if w > 0 && h > 0 { Some((w, h)) } else { None }
+            let fps_p = mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or((30 << 32) | 1);
+            let num = (fps_p >> 32) as f64;
+            let den = (fps_p & 0xFFFF_FFFF).max(1) as f64;
+            let fps = (num / den).clamp(1.0, 240.0);
+            if w > 0 && h > 0 { Some((w, h, fps, bytes)) } else { None }
         })();
         if started {
             let _ = MFShutdown();
@@ -76,36 +89,333 @@ pub fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
     }
 }
 
-/// Builds a cached exact-monitor-resolution H.264 copy (`-refs 1 -bf 0 -crf 20`) to slash RAM
-/// on laptops with heavy 4K DXVA pools or missing hardware codecs.
-pub fn build_screen_res_copy(
+/// Reads encoded video dimensions quickly via Media Foundation without decoding frames.
+pub fn video_dimensions(path: &Path) -> Option<(u32, u32)> {
+    probe_media_info(path).map(|(w, h, _, _)| (w, h))
+}
+
+/// Extracts one small BGRA preview frame from a video or still image for the UI detail card.
+pub fn thumbnail_bgra(path: &Path, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if is_still_image(path) {
+        return unsafe { decode_still_bgra(path, max_w, max_h) };
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let started = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let res = (|| -> Option<(u32, u32, Vec<u8>)> {
+            if !started {
+                return None;
+            }
+            let wide: Vec<u16> = path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut attrs: Option<IMFAttributes> = None;
+            let _ = MFCreateAttributes(&mut attrs, 1);
+            if let Some(ref a) = attrs {
+                let _ = a.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+            }
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), attrs.as_ref()).ok()?;
+            let v_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            reader.SetStreamSelection(v_stream, true).ok()?;
+
+            let native = reader.GetNativeMediaType(v_stream, 0).ok()?;
+            let sz = native.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            let (sw, sh) = ((sz >> 32) as u32, (sz & 0xFFFF_FFFF) as u32);
+            if sw == 0 || sh == 0 {
+                return None;
+            }
+            let scale = (max_w as f64 / sw as f64).min(max_h as f64 / sh as f64).min(1.0);
+            let tw = ((sw as f64 * scale).round() as u32).max(16) & !1;
+            let th = ((sh as f64 * scale).round() as u32).max(16) & !1;
+            let mt = MFCreateMediaType().ok()?;
+            let _ = mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+            let _ = mt.SetUINT64(&MF_MT_FRAME_SIZE, ((tw as u64) << 32) | (th as u64));
+            reader.SetCurrentMediaType(v_stream, None, &mt).ok()?;
+
+            // Seek slightly in (0.5s) to avoid blank fade-in intro frames when possible.
+            let seek = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(5_000_000i64);
+            let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &seek);
+
+            let mut flags = 0u32;
+            let mut sample: Option<IMFSample> = None;
+            reader.ReadSample(v_stream, 0, None, Some(&mut flags), None, Some(&mut sample)).ok()?;
+            let sample = sample?;
+            let buf = sample.GetBufferByIndex(0).or_else(|_| sample.ConvertToContiguousBuffer()).ok()?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len = 0u32;
+            buf.Lock(&mut ptr, None, Some(&mut cur_len)).ok()?;
+            let row_bytes = (tw * 4) as usize;
+            let need = row_bytes * th as usize;
+            let out = if !ptr.is_null() && (cur_len as usize) >= need {
+                let mut pixels = vec![0u8; need];
+                std::ptr::copy_nonoverlapping(ptr, pixels.as_mut_ptr(), need);
+                Some((tw, th, pixels))
+            } else {
+                None
+            };
+            let _ = buf.Unlock();
+            out
+        })();
+        if started {
+            let _ = MFShutdown();
+        }
+        CoUninitialize();
+        res
+    }
+}
+
+/// Downscales a video using Windows' built-in Media Foundation `IMFSinkWriter` (H.264),
+/// requiring zero external `ffmpeg.exe`. Runs at below-normal thread priority.
+unsafe fn build_screen_res_copy_mf(
     src: &Path,
+    dst: &Path,
+    tmp: &Path,
     target_w: u32,
     target_h: u32,
     cancel: &AtomicBool,
     mut on_tick: impl FnMut(u32),
 ) -> Result<PathBuf, String> {
-    let dst = screen_opt_cache_for(src, target_w, target_h);
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))?;
+
+    let res = (|| -> Result<PathBuf, String> {
+        let wide_src: Vec<u16> = src
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_tmp: Vec<u16> = tmp
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut r_attrs: Option<IMFAttributes> = None;
+        let _ = MFCreateAttributes(&mut r_attrs, 2);
+        if let Some(ref a) = r_attrs {
+            // ADVANCED_VIDEO_PROCESSING enables the built-in Video Processor MFT for resizing.
+            let _ = a.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+            let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+        }
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide_src.as_ptr()), r_attrs.as_ref())
+            .map_err(|e| format!("MF reader open failed: {e}"))?;
+        let v_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader
+            .SetStreamSelection(v_stream, true)
+            .map_err(|e| format!("no video stream: {e}"))?;
+
+        let native = reader
+            .GetNativeMediaType(v_stream, 0)
+            .map_err(|e| format!("no native media type: {e}"))?;
+        let frame_sz = native
+            .GetUINT64(&MF_MT_FRAME_SIZE)
+            .map_err(|e| format!("no frame size: {e}"))?;
+        let (src_w, src_h) = ((frame_sz >> 32) as u32, (frame_sz & 0xFFFF_FFFF) as u32);
+        if src_w <= target_w && src_h <= target_h {
+            return Ok(src.to_path_buf());
+        }
+
+        // Preserve aspect ratio while fitting within monitor bounds, rounded to 16px macroblocks.
+        let scale = (target_w as f64 / src_w as f64).min(target_h as f64 / src_h as f64);
+        let out_w = (((src_w as f64 * scale).round() as u32) & !15).max(320).min(target_w);
+        let out_h = (((src_h as f64 * scale).round() as u32) & !15).max(240).min(target_h);
+        let out_sz = ((out_w as u64) << 32) | (out_h as u64);
+        let fps_packed = native
+            .GetUINT64(&MF_MT_FRAME_RATE)
+            .unwrap_or((30u64 << 32) | 1);
+
+        let dec_nv12 = MFCreateMediaType().map_err(|e| e.to_string())?;
+        let _ = dec_nv12.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = dec_nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+        let _ = dec_nv12.SetUINT64(&MF_MT_FRAME_SIZE, out_sz);
+        if let Err(e_nv12) = reader.SetCurrentMediaType(v_stream, None, &dec_nv12) {
+            // Fallback to RGB32 resized output (MF SinkWriter converts RGB32 -> NV12 -> H.264).
+            let dec_rgb = MFCreateMediaType().map_err(|e| e.to_string())?;
+            let _ = dec_rgb.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = dec_rgb.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+            let _ = dec_rgb.SetUINT64(&MF_MT_FRAME_SIZE, out_sz);
+            reader
+                .SetCurrentMediaType(v_stream, None, &dec_rgb)
+                .map_err(|e| format!("MF downscale setup failed (nv12={e_nv12}, rgb32={e})"))?;
+        }
+        let cur_in = reader
+            .GetCurrentMediaType(v_stream)
+            .map_err(|e| format!("MF GetCurrentMediaType failed: {e}"))?;
+
+        let _ = std::fs::remove_file(tmp);
+        let mut w_attrs: Option<IMFAttributes> = None;
+        let _ = MFCreateAttributes(&mut w_attrs, 2);
+        if let Some(ref a) = w_attrs {
+            let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+        }
+        let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_tmp.as_ptr()), None, w_attrs.as_ref())
+            .map_err(|e| format!("MF sink writer failed: {e}"))?;
+
+        let bitrate = (out_w.saturating_mul(out_h).saturating_mul(2)).clamp(1_500_000, 6_000_000);
+        let enc_out = MFCreateMediaType().map_err(|e| e.to_string())?;
+        let _ = enc_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = enc_out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
+        let _ = enc_out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate);
+        let _ = enc_out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        let _ = enc_out.SetUINT64(&MF_MT_FRAME_SIZE, out_sz);
+        let _ = enc_out.SetUINT64(&MF_MT_FRAME_RATE, fps_packed);
+        let _ = enc_out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
+        let _ = enc_out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+
+        let stream_idx = writer
+            .AddStream(&enc_out)
+            .map_err(|e| format!("MF AddStream failed: {e}"))?;
+        writer
+            .SetInputMediaType(stream_idx, &cur_in, None)
+            .map_err(|e| format!("MF SetInputMediaType failed: {e}"))?;
+        writer
+            .BeginWriting()
+            .map_err(|e| format!("MF BeginWriting failed: {e}"))?;
+
+        // Read total duration (100ns units) for accurate progress percentage when available.
+        let dur_100ns: i64 = reader
+            .GetPresentationAttribute(
+                MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                &MF_PD_DURATION,
+            )
+            .ok()
+            .and_then(|pv| pv.Anonymous.Anonymous.Anonymous.hVal.try_into().ok())
+            .unwrap_or(0);
+
+        let fps_num = (fps_packed >> 32).max(1) as i64;
+        let fps_den = (fps_packed & 0xFFFF_FFFF).max(1) as i64;
+        let frame_dur = (10_000_000i64 * fps_den / fps_num).max(1);
+        let mut last_ts = 0i64;
+        let mut frames = 0u32;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(writer);
+                drop(reader);
+                let _ = std::fs::remove_file(tmp);
+                return Err("cancelled".into());
+            }
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample: Option<IMFSample> = None;
+            reader
+                .ReadSample(v_stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))
+                .map_err(|e| format!("MF ReadSample failed: {e}"))?;
+
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                break;
+            }
+            if let Some(sample) = sample {
+                if sample.GetSampleTime().is_err() {
+                    let _ = sample.SetSampleTime(last_ts);
+                    ts = last_ts;
+                }
+                if sample.GetSampleDuration().is_err() {
+                    let _ = sample.SetSampleDuration(frame_dur);
+                }
+                last_ts = ts.saturating_add(frame_dur);
+                writer
+                    .WriteSample(stream_idx, &sample)
+                    .map_err(|e| format!("MF WriteSample failed: {e}"))?;
+                frames = frames.saturating_add(1);
+                if frames % 10 == 0 {
+                    let pct = if dur_100ns > 0 {
+                        ((ts as f64 / dur_100ns as f64) * 90.0).clamp(5.0, 95.0) as u32
+                    } else {
+                        10 + (frames % 85)
+                    };
+                    on_tick(pct);
+                }
+            }
+        }
+
+        if frames == 0 {
+            drop(writer);
+            drop(reader);
+            let _ = std::fs::remove_file(tmp);
+            return Err("MF encoder produced 0 frames".into());
+        }
+
+        writer
+            .Finalize()
+            .map_err(|e| format!("MF Finalize failed: {e}"))?;
+        drop(writer);
+        drop(reader);
+
+        let _ = std::fs::remove_file(dst);
+        std::fs::rename(tmp, dst).map_err(|e| format!("rename failed: {e}"))?;
+        prune_screen_cache(DEFAULT_SCREEN_CACHE_LIMIT_BYTES);
+        log_line(&format!(
+            "screen_opt mf ok: {} {}x{} -> {}x{} ({} frames)",
+            src.display(),
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            frames
+        ));
+        Ok(dst.to_path_buf())
+    })();
+
+    let _ = MFShutdown();
+    CoUninitialize();
+    res
+}
+
+/// Builds a cached H.264 copy matching the selected `VideoProfile` bounds.
+/// Uses Windows' built-in Media Foundation encoder first (works standalone with zero `ffmpeg.exe`),
+/// falling back to `ffmpeg.exe` only when available.
+pub fn build_screen_res_copy(
+    src: &Path,
+    target_w: u32,
+    target_h: u32,
+    profile: VideoProfile,
+    cancel: &AtomicBool,
+    mut on_tick: impl FnMut(u32),
+) -> Result<PathBuf, String> {
+    let dst = screen_opt_cache_for(src, target_w, target_h, profile);
     if dst.is_file() {
         return Ok(dst);
     }
     let tmp = dst.with_extension("tmp.mp4");
+
+    match unsafe { build_screen_res_copy_mf(src, &dst, &tmp, target_w, target_h, cancel, &mut on_tick) } {
+        Ok(p) => return Ok(p),
+        Err(e) if e == "cancelled" => return Err(e),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            log_line(&format!("screen_opt mf fallback: {e}"));
+            if !ffmpeg_available() {
+                return Err(format!("Built-in optimizer failed ({e}) and ffmpeg.exe is not installed."));
+            }
+        }
+    }
+
     let vf = format!(
         "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}"
     );
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
     let mut cmd = Command::new(find_ffmpeg());
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-threads", "2", "-i"])
         .arg(src)
         .args([
             "-vf", &vf,
             "-c:v", "libx264",
             "-preset", "veryfast",
-            "-crf", "20",
+            "-crf", "19",
             "-pix_fmt", "yuv420p",
             "-refs", "1",
             "-bf", "0",
             "-g", "48",
+            "-threads", "2",
             "-an",
             "-movflags", "+faststart",
         ])
@@ -113,7 +423,7 @@ pub fn build_screen_res_copy(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 
     let mut child = cmd.spawn().map_err(|e| format!("failed to run ffmpeg: {e}"))?;
     let mut tick: u32 = 0;
@@ -340,6 +650,11 @@ extern "system" {
     fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut std::ffi::c_void) -> i32;
     fn GdiplusShutdown(token: usize);
     fn GdipCreateBitmapFromFile(filename: *const u16, bitmap: *mut *mut std::ffi::c_void) -> i32;
+    fn GdipCreateBitmapFromScan0(width: i32, height: i32, stride: i32, format: i32, scan0: *mut u8, bitmap: *mut *mut std::ffi::c_void) -> i32;
+    fn GdipGetImageGraphicsContext(image: *mut std::ffi::c_void, graphics: *mut *mut std::ffi::c_void) -> i32;
+    fn GdipSetInterpolationMode(graphics: *mut std::ffi::c_void, mode: i32) -> i32;
+    fn GdipDrawImageRectI(graphics: *mut std::ffi::c_void, image: *mut std::ffi::c_void, x: i32, y: i32, width: i32, height: i32) -> i32;
+    fn GdipDeleteGraphics(graphics: *mut std::ffi::c_void) -> i32;
     fn GdipGetImageWidth(image: *mut std::ffi::c_void, width: *mut u32) -> i32;
     fn GdipGetImageHeight(image: *mut std::ffi::c_void, height: *mut u32) -> i32;
     fn GdipBitmapLockBits(image: *mut std::ffi::c_void, rect: *const GpRect, flags: u32, format: i32, locked: *mut GpBitmapData) -> i32;
@@ -347,7 +662,37 @@ extern "system" {
     fn GdipDisposeImage(image: *mut std::ffi::c_void) -> i32;
 }
 
-unsafe fn decode_still_bgra(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+fn still_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    unsafe {
+        let mut token: usize = 0;
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: 0,
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) != 0 {
+            return None;
+        }
+        let res = (|| -> Option<(u32, u32)> {
+            let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+            let mut bmp: *mut std::ffi::c_void = std::ptr::null_mut();
+            if GdipCreateBitmapFromFile(wide.as_ptr(), &mut bmp) != 0 || bmp.is_null() {
+                return None;
+            }
+            let (mut w, mut h) = (0u32, 0u32);
+            let ok = GdipGetImageWidth(bmp, &mut w) == 0 && GdipGetImageHeight(bmp, &mut h) == 0 && w > 0 && h > 0;
+            let _ = GdipDisposeImage(bmp);
+            if ok { Some((w, h)) } else { None }
+        })();
+        GdiplusShutdown(token);
+        res
+    }
+}
+
+/// Decodes a still image into BGRA pixels, downscaling oversized 8K/12K photos to fit `(max_w, max_h)`
+/// so reveal animations and UI thumbnails never allocate 150-200 MB raw RGBA buffers.
+unsafe fn decode_still_bgra(path: &Path, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
     let mut token: usize = 0;
     let input = GdiplusStartupInput {
         gdiplus_version: 1,
@@ -364,14 +709,38 @@ unsafe fn decode_still_bgra(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let mut bmp: *mut std::ffi::c_void = std::ptr::null_mut();
-        if GdipCreateBitmapFromFile(wide.as_ptr(), &mut bmp) != 0 || bmp.is_null() {
+        let mut src_bmp: *mut std::ffi::c_void = std::ptr::null_mut();
+        if GdipCreateBitmapFromFile(wide.as_ptr(), &mut src_bmp) != 0 || src_bmp.is_null() {
             return None;
         }
-        let (mut w, mut h) = (0u32, 0u32);
-        let ok = GdipGetImageWidth(bmp, &mut w) == 0 && GdipGetImageHeight(bmp, &mut h) == 0 && w > 0 && h > 0;
+        let (mut sw, mut sh) = (0u32, 0u32);
+        let ok = GdipGetImageWidth(src_bmp, &mut sw) == 0 && GdipGetImageHeight(src_bmp, &mut sh) == 0 && sw > 0 && sh > 0;
         let out = if ok {
-            let rect = GpRect { x: 0, y: 0, width: w as i32, height: h as i32 };
+            let (tw, th, active_bmp, owns_scaled) = if sw > max_w || sh > max_h {
+                let scale = (max_w as f64 / sw as f64).min(max_h as f64 / sh as f64);
+                let nw = ((sw as f64 * scale).round() as u32).max(16);
+                let nh = ((sh as f64 * scale).round() as u32).max(16);
+                let mut dst_bmp: *mut std::ffi::c_void = std::ptr::null_mut();
+                let mut gfx: *mut std::ffi::c_void = std::ptr::null_mut();
+                if GdipCreateBitmapFromScan0(nw as i32, nh as i32, 0, 0x26200A, std::ptr::null_mut(), &mut dst_bmp) == 0
+                    && !dst_bmp.is_null()
+                    && GdipGetImageGraphicsContext(dst_bmp, &mut gfx) == 0
+                    && !gfx.is_null()
+                {
+                    let _ = GdipSetInterpolationMode(gfx, 7); // HighQualityBicubic
+                    let _ = GdipDrawImageRectI(gfx, src_bmp, 0, 0, nw as i32, nh as i32);
+                    let _ = GdipDeleteGraphics(gfx);
+                    (nw, nh, dst_bmp, true)
+                } else {
+                    if !dst_bmp.is_null() {
+                        let _ = GdipDisposeImage(dst_bmp);
+                    }
+                    (sw, sh, src_bmp, false)
+                }
+            } else {
+                (sw, sh, src_bmp, false)
+            };
+            let rect = GpRect { x: 0, y: 0, width: tw as i32, height: th as i32 };
             let mut data = GpBitmapData {
                 width: 0,
                 height: 0,
@@ -380,22 +749,26 @@ unsafe fn decode_still_bgra(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
                 scan0: std::ptr::null_mut(),
                 reserved: 0,
             };
-            if GdipBitmapLockBits(bmp, &rect, 1, 0x26200A, &mut data) == 0 && !data.scan0.is_null() {
-                let row_bytes = (w * 4) as usize;
-                let mut pixels = vec![0u8; row_bytes * h as usize];
-                for y in 0..h as usize {
+            let locked_out = if GdipBitmapLockBits(active_bmp, &rect, 1, 0x26200A, &mut data) == 0 && !data.scan0.is_null() {
+                let row_bytes = (tw * 4) as usize;
+                let mut pixels = vec![0u8; row_bytes * th as usize];
+                for y in 0..th as usize {
                     let src_row = data.scan0.offset((y as isize) * (data.stride as isize));
                     std::ptr::copy_nonoverlapping(src_row, pixels.as_mut_ptr().add(y * row_bytes), row_bytes);
                 }
-                let _ = GdipBitmapUnlockBits(bmp, &mut data);
-                Some((w, h, pixels))
+                let _ = GdipBitmapUnlockBits(active_bmp, &mut data);
+                Some((tw, th, pixels))
             } else {
                 None
+            };
+            if owns_scaled {
+                let _ = GdipDisposeImage(active_bmp);
             }
+            locked_out
         } else {
             None
         };
-        let _ = GdipDisposeImage(bmp);
+        let _ = GdipDisposeImage(src_bmp);
         out
     })();
     GdiplusShutdown(token);
@@ -411,17 +784,20 @@ pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) 
     let stop_clone = Arc::clone(&stop);
     let thread = std::thread::spawn(move || {
         unsafe {
-            let Some((img_w, img_h, pixels)) = decode_still_bgra(&path) else {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let cap_w = (width.max(640) as u32).min(1920);
+            let cap_h = (height.max(360) as u32).min(1080);
+            let Some((img_w, img_h, pixels)) = decode_still_bgra(&path, cap_w, cap_h) else {
                 if !stop_clone.load(Ordering::Relaxed) {
                     let _ = set_still_wallpaper(&path);
+                    set_active_path(PATH_STILL);
                 }
                 return;
             };
             if stop_clone.load(Ordering::Relaxed) {
                 return;
             }
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let Ok((hwnd, _backdrop)) = desktop_window(width, height, alpha) else {
                 let _ = set_still_wallpaper(&path);
                 return;
@@ -482,6 +858,7 @@ pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) 
             let start = Instant::now();
             let mut msg = MSG::default();
             let mut native_set = false;
+            let mut shown = false;
             loop {
                 if stop_clone.load(Ordering::Relaxed) {
                     break;
@@ -495,15 +872,20 @@ pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) 
                 ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
                 ctx.Draw(3, 0);
                 let _ = swap.Present(0, DXGI_PRESENT(0));
+                if !shown {
+                    shown = true;
+                    show_wallpaper_window(hwnd, _backdrop, width, height);
+                }
                 if t >= 0.85 && !native_set {
                     native_set = true;
                     let _ = set_still_wallpaper(&path);
+                    set_active_path(PATH_STILL);
                 }
                 if t >= 1.0 {
                     std::thread::sleep(Duration::from_millis(120));
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                std::thread::sleep(Duration::from_millis(33));
             }
             drop(target);
             drop(cbuf);
@@ -528,7 +910,7 @@ pub fn play(path: &str) -> Result<(), Error> {
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let opts = Arc::new(LiveOptions::from_config(&AppConfig::default()));
-    let res = unsafe { run_direct(path, opts, false, &stop, &paused, None) };
+    let res = unsafe { run_direct(path, opts, false, false, &stop, &paused, None) };
     if let Err(ref e) = res {
         log_line(&format!("direct play error: {e}"));
     }
@@ -539,6 +921,7 @@ pub fn play(path: &str) -> Result<(), Error> {
 pub fn spawn(
     path: String,
     opts: Arc<LiveOptions>,
+    sw_decode: bool,
     animate: bool,
 ) -> Result<(PlayHandle, bool), String> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -549,7 +932,7 @@ pub fn spawn(
 
     let thread = std::thread::spawn(move || {
         let mut ready = Some(tx);
-        if let Err(e) = unsafe { run_direct(&path, opts, animate, &stop_clone, &paused_clone, ready.as_mut()) } {
+        if let Err(e) = unsafe { run_direct(&path, opts, sw_decode, animate, &stop_clone, &paused_clone, ready.as_mut()) } {
             log_line(&format!("direct run error: {e}"));
             if let Some(tx) = ready.take() {
                 let _ = tx.send(Err(e.to_string()));
@@ -852,6 +1235,7 @@ unsafe fn read_stream_meta(
 unsafe fn run_direct(
     path: &str,
     opts: Arc<LiveOptions>,
+    sw_decode: bool,
     animate: bool,
     stop: &AtomicBool,
     manual_pause: &AtomicBool,
@@ -869,13 +1253,34 @@ unsafe fn run_direct(
         let mut last_icons_vis = desktop_icons_visible();
         let mut anim_start: Option<Instant> = None;
         let initial_anim_t = if animate { 0.0 } else { 1.0 };
-        let hw_video = !opts.sw_decode.load(Ordering::Relaxed);
+        let hw_video = !sw_decode;
         let (mut hwnd, mut backdrop) = desktop_window(width, height, last_alpha)?;
         let (mut swap, mut device, mut ctx, mut target) =
             create_d3d_device_and_swap(hwnd, width, height, hw_video)?;
 
         let (mut reader, mut vid_w, mut vid_h, mut fps, mut is_nv12, mut is_dxgi_nv12) =
             open_mf_reader(path, &device, hw_video)?;
+        set_active_path(if is_dxgi_nv12 {
+            PATH_HW_NV12
+        } else if is_nv12 {
+            PATH_SW_NV12
+        } else {
+            PATH_RGB32
+        });
+        log_line(&format!(
+            "direct open: {} {}x{} @{:.2}fps path={}",
+            path,
+            vid_w,
+            vid_h,
+            fps,
+            if is_dxgi_nv12 {
+                "hw_dxgi_nv12"
+            } else if is_nv12 {
+                "sw_nv12"
+            } else {
+                "rgb32"
+            }
+        ));
         let (mut cbuf, mut dconst) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness, initial_anim_t)?;
         let mut anim_atlas: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> = if animate {
             let atlas = create_anim_atlas(&device).ok();
@@ -892,9 +1297,12 @@ unsafe fn run_direct(
         let mut sw_nv12: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11ShaderResourceView)> = None;
         let mut msg = MSG::default();
         let mut first_frame = true;
-        let mut was_paused = false;
-        let mut last_trim = Instant::now();
+        let mut device_lost = false;
+        let mut last_shell_check = Instant::now();
+        let mut backdrop_cache = BackdropCache::new();
         let mut next = Instant::now();
+        let mut next_decode = Instant::now();
+        let mut has_frame = false;
         let mut sel = SelectionTracker::new();
 
         loop {
@@ -914,60 +1322,78 @@ unsafe fn run_direct(
                 apply_window_opacity(hwnd, alpha_now);
             }
 
-            let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            let icons_vis = desktop_icons_visible();
-            let icons_changed = icons_vis != last_icons_vis;
-            if icons_changed {
-                last_icons_vis = icons_vis;
-            }
-            let backdrop_lost = backdrop.is_some_and(|b| !IsWindow(Some(b)).as_bool());
-            let backdrop_appeared = backdrop.is_none() && has_shell_backdrop();
-            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared || icons_changed {
-                if IsWindow(Some(hwnd)).as_bool() {
-                    let _ = DestroyWindow(hwnd);
+            // Throttle cross-process shell/display checks to once per second so Explorer is never spammed.
+            if device_lost || last_shell_check.elapsed() >= Duration::from_secs(1) {
+                last_shell_check = Instant::now();
+                let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                let icons_vis = desktop_icons_visible();
+                let icons_changed = icons_vis != last_icons_vis;
+                if icons_changed {
+                    last_icons_vis = icons_vis;
                 }
-                std::thread::sleep(Duration::from_millis(400));
-                width = cur_w;
-                height = cur_h;
-                if let Ok((new_hwnd, new_backdrop)) = desktop_window(width, height, last_alpha) {
-                    hwnd = new_hwnd;
-                    backdrop = new_backdrop;
-                    if let Ok((s, d, c, t)) = create_d3d_device_and_swap(hwnd, width, height, hw_video) {
-                        swap = s;
-                        device = d;
-                        ctx = c;
-                        target = t;
-                        cpu_tex = None;
-                        nv12_tex = None;
-                        sw_nv12 = None;
-                        if let Ok((r, vw, vh, f, nv12, dxgi)) = open_mf_reader(path, &device, hw_video) {
-                            reader = r;
-                            vid_w = vw;
-                            vid_h = vh;
-                            fps = f;
-                            is_nv12 = nv12;
-                            is_dxgi_nv12 = dxgi;
-                            if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness, dconst.anim_t) {
-                                cbuf = cb;
-                                dconst = dc;
-                            }
-                        }
-                        if dconst.anim_t < 1.0 {
-                            anim_atlas = create_anim_atlas(&device).ok();
-                            if let Some((_, ref srv)) = anim_atlas {
-                                ctx.PSSetShaderResources(3, Some(&[Some(srv.clone())]));
-                            }
-                        }
-                        first_frame = true;
+                let backdrop_lost = backdrop.is_some_and(|b| !IsWindow(Some(b)).as_bool());
+                let backdrop_appeared = backdrop.is_none() && has_shell_backdrop();
+                if device_lost || !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared || icons_changed {
+                    if device_lost {
+                        log_line("direct: D3D11 device lost, recreating pipeline");
+                        device_lost = false;
                     }
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                    width = cur_w;
+                    height = cur_h;
+                    if let Ok((new_hwnd, new_backdrop)) = desktop_window(width, height, last_alpha) {
+                        hwnd = new_hwnd;
+                        backdrop = new_backdrop;
+                        backdrop_cache = BackdropCache::new();
+                        if let Ok((s, d, c, t)) = create_d3d_device_and_swap(hwnd, width, height, hw_video) {
+                            swap = s;
+                            device = d;
+                            ctx = c;
+                            target = t;
+                            cpu_tex = None;
+                            nv12_tex = None;
+                            sw_nv12 = None;
+                            has_frame = false;
+                            if let Ok((r, vw, vh, f, nv12, dxgi)) = open_mf_reader(path, &device, hw_video) {
+                                reader = r;
+                                vid_w = vw;
+                                vid_h = vh;
+                                fps = f;
+                                is_nv12 = nv12;
+                                is_dxgi_nv12 = dxgi;
+                                set_active_path(if is_dxgi_nv12 {
+                                    PATH_HW_NV12
+                                } else if is_nv12 {
+                                    PATH_SW_NV12
+                                } else {
+                                    PATH_RGB32
+                                });
+                                if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness, dconst.anim_t) {
+                                    cbuf = cb;
+                                    dconst = dc;
+                                }
+                            }
+                            if dconst.anim_t < 1.0 {
+                                anim_atlas = create_anim_atlas(&device).ok();
+                                if let Some((_, ref srv)) = anim_atlas {
+                                    ctx.PSSetShaderResources(3, Some(&[Some(srv.clone())]));
+                                }
+                            }
+                            first_frame = true;
+                        }
+                    }
+                    next = Instant::now();
+                    next_decode = Instant::now();
+                    continue;
                 }
-                next = Instant::now();
-                continue;
             }
 
             if let Some(b) = backdrop {
                 if IsWindow(Some(b)).as_bool() {
-                    sync_backdrop_overlay(hwnd, b, width, height);
+                    backdrop_cache.sync(hwnd, b, width, height);
                 }
             }
 
@@ -983,15 +1409,11 @@ unsafe fn run_direct(
             };
 
             if !first_frame && !animating && should_pause(policy, manual_pause) {
-                if !was_paused {
-                    was_paused = true;
-                    trim_working_set();
-                }
                 std::thread::sleep(Duration::from_millis(500));
                 next = Instant::now();
+                next_decode = Instant::now();
                 continue;
             }
-            was_paused = false;
 
             let (sel_rect, sel_changed, _) = if opts.selection_box.load(Ordering::Relaxed) {
                 sel.update(backdrop, hwnd)
@@ -1010,275 +1432,263 @@ unsafe fn run_direct(
                 ctx.UpdateSubresource(&cbuf, 0, None, (&dconst as *const DirectConstants).cast(), 0, 0);
             }
             if anim_t >= 1.0 && anim_atlas.is_some() {
-                // Free the temporary glyph atlas and trim working set immediately after reveal ends.
                 ctx.PSSetShaderResources(3, Some(&[None]));
                 anim_atlas = None;
-                trim_working_set();
-                last_trim = Instant::now();
-            } else if !first_frame && last_trim.elapsed() >= Duration::from_secs(30) {
-                trim_working_set();
-                last_trim = Instant::now();
             }
 
-            let mut flags = 0u32;
-            let mut sample: Option<IMFSample> = None;
-            let hr = reader.ReadSample(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                0,
-                None,
-                Some(&mut flags),
-                None,
-                Some(&mut sample),
-            );
-            if let Err(e) = hr {
-                return Err(format!("failed to decode video frame ({e})").into());
-            }
-            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-                if let Ok((_, vw, vh, f, nv12)) = read_stream_meta(&reader, is_nv12) {
-                    vid_w = vw;
-                    vid_h = vh;
-                    fps = f;
-                    is_nv12 = nv12;
-                    if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness, dconst.anim_t) {
-                        cbuf = cb;
-                        dconst = dc;
-                    }
+            let eff_fps = opts.effective_fps(fps);
+            let now = Instant::now();
+            let should_decode = first_frame || !animating || now >= next_decode;
+            if !should_decode && has_frame && (anim_changed || sel_changed || br_changed) {
+                ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
+                ctx.Draw(3, 0);
+                if is_device_lost(swap.Present(0, DXGI_PRESENT(0))) {
+                    device_lost = true;
+                    continue;
                 }
             }
+            if should_decode {
+                next_decode = now + Duration::from_secs_f64(1.0 / eff_fps);
+                let mut flags = 0u32;
+                let mut sample: Option<IMFSample> = None;
+                let hr = reader.ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    None,
+                    Some(&mut sample),
+                );
+                if let Err(e) = hr {
+                    return Err(format!("failed to decode video frame ({e})").into());
+                }
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                    if let Ok((_, vw, vh, f, nv12)) = read_stream_meta(&reader, is_nv12) {
+                        vid_w = vw;
+                        vid_h = vh;
+                        fps = f;
+                        is_nv12 = nv12;
+                        if let Ok((cb, dc)) = set_aspect_cbuffer(&device, &ctx, vid_w, vid_h, width, height, is_nv12, last_brightness, dconst.anim_t) {
+                            cbuf = cb;
+                            dconst = dc;
+                        }
+                    }
+                }
 
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-                let zero = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(0i64);
-                let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &zero);
-                next = Instant::now();
-                continue;
-            }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                    let zero = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(0i64);
+                    let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &zero);
+                    next = Instant::now();
+                    next_decode = Instant::now();
+                    continue;
+                }
 
-            if let Some(sample) = sample {
-                // Prefer GetBufferByIndex(0) to avoid forcing an extra contiguous CPU buffer allocation.
-                let buf_opt = sample
-                    .GetBufferByIndex(0)
-                    .or_else(|_| sample.ConvertToContiguousBuffer());
-                if let Ok(buf) = buf_opt {
-                    let mut rendered = false;
-                    // Hardware GPU path: keep NV12 frame on the GPU. Avoid extra CopySubresourceRegion
-                    // when the decoder texture already supports direct shader sampling (saves ~12 MB at 4K).
-                    if is_nv12 && is_dxgi_nv12 {
-                        if let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() {
-                            let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
-                            if dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex).is_ok() && !raw_tex.is_null() {
-                                let tex = ID3D11Texture2D::from_raw(raw_tex);
-                                let sub = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
-                                let mut tdesc = D3D11_TEXTURE2D_DESC::default();
-                                tex.GetDesc(&mut tdesc);
-                                let can_bind_direct = (tdesc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0
-                                    && tdesc.ArraySize == 1
-                                    && sub == 0;
-                                if can_bind_direct {
-                                    let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                                        Format: DXGI_FORMAT_R8_UNORM,
-                                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                                            Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
-                                        },
-                                    };
-                                    let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                                        Format: DXGI_FORMAT_R8G8_UNORM,
-                                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                                            Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
-                                        },
-                                    };
-                                    let (mut sy, mut suv) = (None, None);
-                                    if device.CreateShaderResourceView(&tex, Some(&y_desc), Some(&mut sy)).is_ok()
-                                        && device.CreateShaderResourceView(&tex, Some(&uv_desc), Some(&mut suv)).is_ok()
-                                    {
-                                        if let (Some(sy), Some(suv)) = (sy, suv) {
-                                            ctx.PSSetShaderResources(0, Some(&[Some(sy), Some(suv), None]));
-                                            ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
-                                            ctx.Draw(3, 0);
-                                            let _ = swap.Present(0, DXGI_PRESENT(0));
-                                            rendered = true;
-                                        }
-                                    }
-                                }
-                                if !rendered && nv12_tex.is_none() {
-                                    let desc = D3D11_TEXTURE2D_DESC {
-                                        Width: tdesc.Width,
-                                        Height: tdesc.Height,
-                                        MipLevels: 1,
-                                        ArraySize: 1,
-                                        Format: DXGI_FORMAT_NV12,
-                                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                        Usage: D3D11_USAGE_DEFAULT,
-                                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                                        ..Default::default()
-                                    };
-                                    let mut dst = None;
-                                    if device.CreateTexture2D(&desc, None, Some(&mut dst)).is_ok() {
-                                        if let Some(dst) = dst {
-                                            let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                                                Format: DXGI_FORMAT_R8_UNORM,
-                                                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                                                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                                                    Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
-                                                },
-                                            };
-                                            let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                                                Format: DXGI_FORMAT_R8G8_UNORM,
-                                                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                                                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                                                    Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
-                                                },
-                                            };
-                                            let (mut sy, mut suv) = (None, None);
-                                            if device.CreateShaderResourceView(&dst, Some(&y_desc), Some(&mut sy)).is_ok()
-                                                && device.CreateShaderResourceView(&dst, Some(&uv_desc), Some(&mut suv)).is_ok()
-                                            {
-                                                if let (Some(sy), Some(suv)) = (sy, suv) {
-                                                    nv12_tex = Some((dst, sy, suv));
+                if let Some(sample) = sample {
+                    // Prefer GetBufferByIndex(0) to avoid forcing an extra contiguous CPU buffer allocation.
+                    let buf_opt = sample
+                        .GetBufferByIndex(0)
+                        .or_else(|_| sample.ConvertToContiguousBuffer());
+                    if let Ok(buf) = buf_opt {
+                        let mut rendered = false;
+                        // Hardware GPU path: copy into a single reusable NV12 texture on the GPU.
+                        // Avoids per-frame CreateShaderResourceView churn on Intel D3D11VA drivers.
+                        if is_nv12 && is_dxgi_nv12 {
+                            if let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() {
+                                let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+                                if dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex).is_ok() && !raw_tex.is_null() {
+                                    let tex = ID3D11Texture2D::from_raw(raw_tex);
+                                    let sub = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                                    if nv12_tex.is_none() {
+                                        let mut tdesc = D3D11_TEXTURE2D_DESC::default();
+                                        tex.GetDesc(&mut tdesc);
+                                        let desc = D3D11_TEXTURE2D_DESC {
+                                            Width: tdesc.Width,
+                                            Height: tdesc.Height,
+                                            MipLevels: 1,
+                                            ArraySize: 1,
+                                            Format: DXGI_FORMAT_NV12,
+                                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                            Usage: D3D11_USAGE_DEFAULT,
+                                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                                            ..Default::default()
+                                        };
+                                        let mut dst = None;
+                                        if device.CreateTexture2D(&desc, None, Some(&mut dst)).is_ok() {
+                                            if let Some(dst) = dst {
+                                                let y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                                                    Format: DXGI_FORMAT_R8_UNORM,
+                                                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                                                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                                        Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                                                    },
+                                                };
+                                                let uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                                                    Format: DXGI_FORMAT_R8G8_UNORM,
+                                                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                                                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                                                        Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                                                    },
+                                                };
+                                                let (mut sy, mut suv) = (None, None);
+                                                if device.CreateShaderResourceView(&dst, Some(&y_desc), Some(&mut sy)).is_ok()
+                                                    && device.CreateShaderResourceView(&dst, Some(&uv_desc), Some(&mut suv)).is_ok()
+                                                {
+                                                    if let (Some(sy), Some(suv)) = (sy, suv) {
+                                                        nv12_tex = Some((dst, sy, suv));
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                if !rendered {
                                     if let Some((ref dst, ref sy, ref suv)) = nv12_tex {
                                         ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, &tex, sub, None);
                                         ctx.PSSetShaderResources(0, Some(&[Some(sy.clone()), Some(suv.clone()), None]));
                                         ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
                                         ctx.Draw(3, 0);
-                                        let _ = swap.Present(0, DXGI_PRESENT(0));
+                                        if is_device_lost(swap.Present(0, DXGI_PRESENT(0))) {
+                                            device_lost = true;
+                                            continue;
+                                        }
                                         rendered = true;
+                                        has_frame = true;
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Software NV12 path: upload Y + UV planes directly to two minimal R8/R8G8 textures (zero DXVA pool).
-                    if !rendered && is_nv12 {
-                        let mut ptr: *mut u8 = std::ptr::null_mut();
-                        let mut cur_len = 0u32;
-                        if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
-                            if sw_nv12.is_none() {
-                                let y_desc = D3D11_TEXTURE2D_DESC {
-                                    Width: vid_w,
-                                    Height: vid_h,
-                                    MipLevels: 1,
-                                    ArraySize: 1,
-                                    Format: DXGI_FORMAT_R8_UNORM,
-                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                    Usage: D3D11_USAGE_DEFAULT,
-                                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                                    ..Default::default()
-                                };
-                                let uv_desc = D3D11_TEXTURE2D_DESC {
-                                    Width: vid_w / 2,
-                                    Height: vid_h / 2,
-                                    MipLevels: 1,
-                                    ArraySize: 1,
-                                    Format: DXGI_FORMAT_R8G8_UNORM,
-                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                    Usage: D3D11_USAGE_DEFAULT,
-                                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                                    ..Default::default()
-                                };
-                                let (mut yt, mut uvt) = (None, None);
-                                if device.CreateTexture2D(&y_desc, None, Some(&mut yt)).is_ok()
-                                    && device.CreateTexture2D(&uv_desc, None, Some(&mut uvt)).is_ok()
-                                {
-                                    if let (Some(yt), Some(uvt)) = (yt, uvt) {
-                                        let (mut sy, mut suv) = (None, None);
-                                        if device.CreateShaderResourceView(&yt, None, Some(&mut sy)).is_ok()
-                                            && device.CreateShaderResourceView(&uvt, None, Some(&mut suv)).is_ok()
-                                        {
-                                            if let (Some(sy), Some(suv)) = (sy, suv) {
-                                                sw_nv12 = Some((yt, sy, uvt, suv));
+                        // Software NV12 path: upload Y + UV planes directly to two minimal R8/R8G8 textures (zero DXVA pool).
+                        if !rendered && is_nv12 {
+                            let mut ptr: *mut u8 = std::ptr::null_mut();
+                            let mut cur_len = 0u32;
+                            if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
+                                if sw_nv12.is_none() {
+                                    let y_desc = D3D11_TEXTURE2D_DESC {
+                                        Width: vid_w,
+                                        Height: vid_h,
+                                        MipLevels: 1,
+                                        ArraySize: 1,
+                                        Format: DXGI_FORMAT_R8_UNORM,
+                                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                        Usage: D3D11_USAGE_DEFAULT,
+                                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                                        ..Default::default()
+                                    };
+                                    let uv_desc = D3D11_TEXTURE2D_DESC {
+                                        Width: vid_w / 2,
+                                        Height: vid_h / 2,
+                                        MipLevels: 1,
+                                        ArraySize: 1,
+                                        Format: DXGI_FORMAT_R8G8_UNORM,
+                                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                        Usage: D3D11_USAGE_DEFAULT,
+                                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                                        ..Default::default()
+                                    };
+                                    let (mut yt, mut uvt) = (None, None);
+                                    if device.CreateTexture2D(&y_desc, None, Some(&mut yt)).is_ok()
+                                        && device.CreateTexture2D(&uv_desc, None, Some(&mut uvt)).is_ok()
+                                    {
+                                        if let (Some(yt), Some(uvt)) = (yt, uvt) {
+                                            let (mut sy, mut suv) = (None, None);
+                                            if device.CreateShaderResourceView(&yt, None, Some(&mut sy)).is_ok()
+                                                && device.CreateShaderResourceView(&uvt, None, Some(&mut suv)).is_ok()
+                                            {
+                                                if let (Some(sy), Some(suv)) = (sy, suv) {
+                                                    sw_nv12 = Some((yt, sy, uvt, suv));
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                if let Some((ref yt, ref sy, ref uvt, ref suv)) = sw_nv12 {
+                                    let stride = if (cur_len as usize) == ((vid_w * vid_h * 3 / 2) as usize) {
+                                        vid_w
+                                    } else {
+                                        (cur_len.saturating_mul(2) / (vid_h.max(1) * 3)).max(vid_w)
+                                    };
+                                    let y_bytes = (stride * vid_h) as usize;
+                                    let uv_bytes = (stride * (vid_h / 2)) as usize;
+                                    if (cur_len as usize) >= y_bytes + uv_bytes {
+                                        ctx.UpdateSubresource(yt, 0, None, ptr.cast(), stride, 0);
+                                        ctx.UpdateSubresource(uvt, 0, None, ptr.add(y_bytes).cast(), stride, 0);
+                                        ctx.PSSetShaderResources(0, Some(&[Some(sy.clone()), Some(suv.clone()), None]));
+                                        ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
+                                        ctx.Draw(3, 0);
+                                        if is_device_lost(swap.Present(0, DXGI_PRESENT(0))) {
+                                            let _ = buf.Unlock();
+                                            device_lost = true;
+                                            continue;
+                                        }
+                                        rendered = true;
+                                        has_frame = true;
+                                    }
+                                }
+                                let _ = buf.Unlock();
                             }
-                            if let Some((ref yt, ref sy, ref uvt, ref suv)) = sw_nv12 {
-                                let stride = if (cur_len as usize) == ((vid_w * vid_h * 3 / 2) as usize) {
-                                    vid_w
-                                } else {
-                                    (cur_len.saturating_mul(2) / (vid_h.max(1) * 3)).max(vid_w)
-                                };
-                                let y_bytes = (stride * vid_h) as usize;
-                                let uv_bytes = (stride * (vid_h / 2)) as usize;
-                                if (cur_len as usize) >= y_bytes + uv_bytes {
-                                    ctx.UpdateSubresource(yt, 0, None, ptr.cast(), stride, 0);
-                                    ctx.UpdateSubresource(uvt, 0, None, ptr.add(y_bytes).cast(), stride, 0);
-                                    ctx.PSSetShaderResources(0, Some(&[Some(sy.clone()), Some(suv.clone()), None]));
+                        }
+
+                        if !rendered && !is_nv12 {
+                            let mut ptr: *mut u8 = std::ptr::null_mut();
+                            let mut cur_len = 0u32;
+                            if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
+                                if cpu_tex.is_none() {
+                                    let desc = D3D11_TEXTURE2D_DESC {
+                                        Width: vid_w,
+                                        Height: vid_h,
+                                        MipLevels: 1,
+                                        ArraySize: 1,
+                                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                        Usage: D3D11_USAGE_DEFAULT,
+                                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                                        ..Default::default()
+                                    };
+                                    if let Ok(mut t) = {
+                                        let mut o = None;
+                                        device.CreateTexture2D(&desc, None, Some(&mut o)).map(|_| o)
+                                    } {
+                                        if let Some(tex) = t.take() {
+                                            let mut srv = None;
+                                            if device.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_ok() {
+                                                if let Some(srv) = srv {
+                                                    cpu_tex = Some((tex, srv));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((ref tex, ref srv)) = cpu_tex {
+                                    ctx.UpdateSubresource(tex, 0, None, ptr.cast(), vid_w * 4, 0);
+                                    ctx.PSSetShaderResources(2, Some(&[Some(srv.clone())]));
                                     ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
                                     ctx.Draw(3, 0);
-                                    let _ = swap.Present(0, DXGI_PRESENT(0));
-                                    rendered = true;
-                                }
-                            }
-                            let _ = buf.Unlock();
-                        }
-                    }
-
-                    if !rendered && !is_nv12 {
-                        let mut ptr: *mut u8 = std::ptr::null_mut();
-                        let mut cur_len = 0u32;
-                        if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
-                            if cpu_tex.is_none() {
-                                let desc = D3D11_TEXTURE2D_DESC {
-                                    Width: vid_w,
-                                    Height: vid_h,
-                                    MipLevels: 1,
-                                    ArraySize: 1,
-                                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                    Usage: D3D11_USAGE_DEFAULT,
-                                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                                    ..Default::default()
-                                };
-                                if let Ok(mut t) = {
-                                    let mut o = None;
-                                    device.CreateTexture2D(&desc, None, Some(&mut o)).map(|_| o)
-                                } {
-                                    if let Some(tex) = t.take() {
-                                        let mut srv = None;
-                                        if device.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_ok() {
-                                            if let Some(srv) = srv {
-                                                cpu_tex = Some((tex, srv));
-                                            }
-                                        }
+                                    if is_device_lost(swap.Present(0, DXGI_PRESENT(0))) {
+                                        let _ = buf.Unlock();
+                                        device_lost = true;
+                                        continue;
                                     }
+                                    has_frame = true;
                                 }
+                                let _ = buf.Unlock();
                             }
-                            if let Some((ref tex, ref srv)) = cpu_tex {
-                                ctx.UpdateSubresource(tex, 0, None, ptr.cast(), vid_w * 4, 0);
-                                ctx.PSSetShaderResources(2, Some(&[Some(srv.clone())]));
-                                ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
-                                ctx.Draw(3, 0);
-                                let _ = swap.Present(0, DXGI_PRESENT(0));
-                            }
-                            let _ = buf.Unlock();
                         }
-                    }
 
-                    if first_frame {
-                        first_frame = false;
-                        if animate && anim_start.is_none() {
-                            anim_start = Some(Instant::now());
-                        }
-                        trim_working_set();
-                        last_trim = Instant::now();
-                        if let Some(tx) = ready.take() {
-                            let _ = tx.send(Ok(!is_nv12));
+                        if first_frame && has_frame {
+                            first_frame = false;
+                            show_wallpaper_window(hwnd, backdrop, width, height);
+                            if animate && anim_start.is_none() {
+                                anim_start = Some(Instant::now());
+                            }
+                            if let Some(tx) = ready.take() {
+                                let _ = tx.send(Ok(!is_nv12));
+                            }
                         }
                     }
                 }
             }
 
-            let eff_fps = opts.effective_fps(fps);
             let step = if animating {
-                Duration::from_millis(16)
+                Duration::from_millis(33)
             } else {
                 Duration::from_secs_f64(1.0 / eff_fps)
             };
@@ -1289,6 +1699,7 @@ unsafe fn run_direct(
             }
         }
 
+        set_active_path(PATH_IDLE);
         drop(anim_atlas);
         drop(nv12_tex);
         drop(sw_nv12);

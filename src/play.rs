@@ -6,12 +6,12 @@ use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w, BOOL, PCSTR};
+use windows::core::{s, w, BOOL, HRESULT, PCSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
@@ -22,8 +22,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, SetProcessWorkingSetSize,
-    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    GetCurrentProcessId, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -111,9 +110,39 @@ pub fn minimize_all_windows() {
     }
 }
 
-pub fn trim_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+pub const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+pub const DXGI_ERR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A_0005u32 as i32);
+pub const DXGI_ERR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
+
+pub fn is_device_lost(hr: HRESULT) -> bool {
+    hr == DXGI_ERR_DEVICE_REMOVED || hr == DXGI_ERR_DEVICE_RESET
+}
+
+/// Live decode/render path reported directly to the UI (zero fake metrics).
+pub const PATH_IDLE: u8 = 0;
+pub const PATH_HW_NV12: u8 = 1;
+pub const PATH_SW_NV12: u8 = 2;
+pub const PATH_RGB32: u8 = 3;
+pub const PATH_ASCII: u8 = 4;
+pub const PATH_STILL: u8 = 5;
+pub const PATH_OPTIMIZING: u8 = 6;
+
+static ACTIVE_PATH: AtomicU8 = AtomicU8::new(PATH_IDLE);
+
+pub fn set_active_path(code: u8) {
+    ACTIVE_PATH.store(code, Ordering::Relaxed);
+}
+
+pub fn active_path_label() -> &'static str {
+    match ACTIVE_PATH.load(Ordering::Relaxed) {
+        PATH_HW_NV12 => "HW NV12",
+        PATH_SW_NV12 => "SW NV12",
+        PATH_RGB32 => "SW RGB32",
+        PATH_ASCII => "ASCII ASC2",
+        PATH_STILL => "Static Image",
+        PATH_OPTIMIZING => "Optimizing...",
+        _ => "Idle",
     }
 }
 
@@ -123,7 +152,15 @@ pub fn log_line(msg: &str) {
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("asciiwall");
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("asciiwall.log")) {
+    let path = dir.join("asciiwall.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let old = dir.join("asciiwall.log.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{msg}");
     }
 }
@@ -488,6 +525,81 @@ pub unsafe fn compute_safe_overlay_rect(backdrop: Option<HWND>, sw: i32, sh: i32
     rc
 }
 
+/// Caches safe overlay geometry so `SHAppBarMessage` (synchronous Explorer IPC) runs at most
+/// every 2 seconds instead of 24-60 times per second, preventing Explorer-induced hangs.
+pub struct BackdropCache {
+    want: RECT,
+    rect_checked: Option<Instant>,
+    z_checked: Option<Instant>,
+    last_size: (i32, i32),
+}
+
+impl BackdropCache {
+    pub fn new() -> Self {
+        Self {
+            want: RECT::default(),
+            rect_checked: None,
+            z_checked: None,
+            last_size: (0, 0),
+        }
+    }
+
+    pub unsafe fn sync(&mut self, hwnd: HWND, backdrop: HWND, sw: i32, sh: i32) {
+        let now = Instant::now();
+        let need_rect = self.last_size != (sw, sh)
+            || self
+                .rect_checked
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2));
+        if need_rect {
+            self.want = compute_safe_overlay_rect(Some(backdrop), sw, sh);
+            self.rect_checked = Some(now);
+            self.last_size = (sw, sh);
+        }
+        let need_z = self
+            .z_checked
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250));
+        if !need_rect && !need_z {
+            return;
+        }
+        self.z_checked = Some(now);
+        let mut cur = RECT::default();
+        let size_changed = GetWindowRect(hwnd, &mut cur).is_ok() && cur != self.want;
+        let prev = GetWindow(backdrop, GW_HWNDPREV).unwrap_or(HWND_BOTTOM);
+        let z_changed = prev != hwnd;
+        if !size_changed && !z_changed {
+            return;
+        }
+        let insert_after = if prev.is_invalid() { HWND_BOTTOM } else { prev };
+        let mut flags = SWP_NOACTIVATE;
+        if !size_changed {
+            flags |= SWP_NOMOVE | SWP_NOSIZE;
+        }
+        if !z_changed {
+            flags |= SWP_NOZORDER;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            self.want.left,
+            self.want.top,
+            self.want.right - self.want.left,
+            self.want.bottom - self.want.top,
+            flags,
+        );
+    }
+}
+
+/// Reveals the wallpaper window only after its first frame is rendered so DWM can never
+/// ghost a newly created blank window during D3D11/Media Foundation initialization.
+pub unsafe fn show_wallpaper_window(hwnd: HWND, backdrop: Option<HWND>, sw: i32, sh: i32) {
+    if let Some(b) = backdrop {
+        if IsWindow(Some(b)).as_bool() {
+            sync_backdrop_overlay(hwnd, b, sw, sh);
+        }
+    }
+    let _ = ShowWindow(hwnd, SW_SHOWNA);
+}
+
 /// Keeps the overlay immediately above `backdrop` (strictly below apps/taskbars)
 /// and adapts its bounds automatically if the taskbar edge or auto-hide state changes.
 pub unsafe fn sync_backdrop_overlay(hwnd: HWND, backdrop: HWND, sw: i32, sh: i32) {
@@ -500,7 +612,7 @@ pub unsafe fn sync_backdrop_overlay(hwnd: HWND, backdrop: HWND, sw: i32, sh: i32
         return;
     }
     let insert_after = if prev.is_invalid() { HWND_BOTTOM } else { prev };
-    let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    let mut flags = SWP_NOACTIVATE;
     if !size_changed {
         flags |= SWP_NOMOVE | SWP_NOSIZE;
     }
@@ -545,16 +657,18 @@ pub unsafe fn desktop_window(
 
     if let Some(backdrop) = find_shell_backdrop() {
         let rc = compute_safe_overlay_rect(Some(backdrop), width, height);
+        // No cross-process owner (avoids coupling message queue / DWM ghosting to third-party shells),
+        // and created hidden until frame 1 is presented so DWM never ghosts the window during setup.
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
             w!("asciiwall"),
             w!("asciiwall"),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             rc.left,
             rc.top,
             rc.right - rc.left,
             rc.bottom - rc.top,
-            Some(backdrop),
+            None,
             None,
             Some(instance),
             None,
@@ -573,7 +687,7 @@ pub unsafe fn desktop_window(
 
     let icons = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).ok();
     let child_worker = FindWindowExW(Some(progman), None, w!("WorkerW"), None).ok();
-    let (parent, use_layered) = match (icons, child_worker) {
+    let (parent, _use_layered) = match (icons, child_worker) {
         (_, Some(w)) => (w, true),
         (Some(_), None) => (progman, true),
         (None, None) => {
@@ -601,12 +715,13 @@ pub unsafe fn desktop_window(
     let mut origin = [POINT { x: 0, y: 0 }];
     MapWindowPoints(None, Some(parent), &mut origin);
 
-    let ex_style = if use_layered || alpha < 255 { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+    // Avoid WS_EX_LAYERED when opaque (saves DWM redirection surface: ~8 MB at 1080p, ~32 MB at 4K).
+    let ex_style = if alpha < 255 { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
     let hwnd = CreateWindowExW(
         ex_style,
         w!("asciiwall"),
         w!("asciiwall"),
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_CLIPSIBLINGS,
         origin[0].x,
         origin[0].y,
         width,
@@ -616,7 +731,7 @@ pub unsafe fn desktop_window(
         Some(instance),
         None,
     )?;
-    if use_layered || alpha < 255 {
+    if alpha < 255 {
         SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
     }
     let insert_after = if parent == progman { icons.unwrap_or(HWND_TOP) } else { HWND_TOP };
@@ -627,17 +742,18 @@ pub unsafe fn desktop_window(
         origin[0].y,
         width,
         height,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        SWP_NOACTIVATE,
     )?;
 
     log_line(&format!(
-        "desktop_window: progman={:?} icons={:?} parent={:?} hwnd={:?} size={}x{}",
+        "desktop_window: progman={:?} icons={:?} parent={:?} hwnd={:?} size={}x{} layered={}",
         progman.0,
         icons.map(|h| h.0),
         parent.0,
         hwnd.0,
         width,
-        height
+        height,
+        alpha < 255
     ));
     Ok((hwnd, None))
 }
@@ -868,12 +984,18 @@ pub unsafe fn should_pause(policy: PausePolicy, manual_pause: &AtomicBool) -> bo
     if IsZoomed(fg).as_bool() {
         return true;
     }
+    // Check coverage against the monitor the foreground window actually sits on (multi-monitor safe).
+    let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     let mut r = RECT::default();
-    GetWindowRect(fg, &mut r).is_ok()
-        && r.left <= 0
-        && r.top <= 0
-        && r.right >= GetSystemMetrics(SM_CXSCREEN)
-        && r.bottom >= GetSystemMetrics(SM_CYSCREEN)
+    if GetMonitorInfoW(mon, &mut mi).as_bool() && GetWindowRect(fg, &mut r).is_ok() {
+        let mr = mi.rcMonitor;
+        return r.left <= mr.left && r.top <= mr.top && r.right >= mr.right && r.bottom >= mr.bottom;
+    }
+    false
 }
 
 pub struct PlayHandle {
@@ -1133,7 +1255,11 @@ unsafe fn run(
     let mut index: u32 = 0;
     let mut msg = MSG::default();
     let mut first_frame = true;
+    let mut last_shell_check = Instant::now();
+    let mut backdrop_cache = BackdropCache::new();
     let mut sel = SelectionTracker::new();
+    let mut device_lost = false;
+    set_active_path(PATH_ASCII);
 
     let result: Result<(), Error> = (|| {
         loop {
@@ -1153,53 +1279,61 @@ unsafe fn run(
                 apply_window_opacity(hwnd, alpha_now);
             }
 
-            // Automatically recover from Explorer restart, display change, shell backdrop change, or desktop icon toggle.
-            let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            let icons_vis = desktop_icons_visible();
-            let icons_changed = icons_vis != last_icons_vis;
-            if icons_changed {
-                last_icons_vis = icons_vis;
-            }
-            let backdrop_lost = backdrop.is_some_and(|b| !IsWindow(Some(b)).as_bool());
-            let backdrop_appeared = backdrop.is_none() && has_shell_backdrop();
-            if !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared || icons_changed {
-                if IsWindow(Some(hwnd)).as_bool() {
-                    let _ = DestroyWindow(hwnd);
+            // Throttle cross-process shell/display checks to once per second so Explorer is never spammed.
+            if device_lost || last_shell_check.elapsed() >= Duration::from_secs(1) {
+                last_shell_check = Instant::now();
+                let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                let icons_vis = desktop_icons_visible();
+                let icons_changed = icons_vis != last_icons_vis;
+                if icons_changed {
+                    last_icons_vis = icons_vis;
                 }
-                std::thread::sleep(Duration::from_millis(400));
-                width = cur_w;
-                height = cur_h;
-                if let Ok((new_hwnd, new_backdrop)) = desktop_window(width, height, last_alpha) {
-                    hwnd = new_hwnd;
-                    backdrop = new_backdrop;
-                    if let Ok((s, d, c, t, ct, cb, cst)) = create_d3d_pipeline(
-                        hwnd,
-                        width,
-                        height,
-                        cols,
-                        rows,
-                        stream.is_color,
-                        color_override,
-                        last_brightness,
-                        constants.anim_t,
-                    ) {
-                        swap = s;
-                        _device = d;
-                        ctx = c;
-                        target = t;
-                        cell_tex = ct;
-                        cbuffer = cb;
-                        constants = cst;
-                        first_frame = true;
+                let backdrop_lost = backdrop.is_some_and(|b| !IsWindow(Some(b)).as_bool());
+                let backdrop_appeared = backdrop.is_none() && has_shell_backdrop();
+                if device_lost || !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared || icons_changed {
+                    if device_lost {
+                        log_line("ascii: D3D11 device lost, recreating pipeline");
+                        device_lost = false;
                     }
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                    width = cur_w;
+                    height = cur_h;
+                    if let Ok((new_hwnd, new_backdrop)) = desktop_window(width, height, last_alpha) {
+                        hwnd = new_hwnd;
+                        backdrop = new_backdrop;
+                        backdrop_cache = BackdropCache::new();
+                        if let Ok((s, d, c, t, ct, cb, cst)) = create_d3d_pipeline(
+                            hwnd,
+                            width,
+                            height,
+                            cols,
+                            rows,
+                            stream.is_color,
+                            color_override,
+                            last_brightness,
+                            constants.anim_t,
+                        ) {
+                            swap = s;
+                            _device = d;
+                            ctx = c;
+                            target = t;
+                            cell_tex = ct;
+                            cbuffer = cb;
+                            constants = cst;
+                            first_frame = true;
+                        }
+                    }
+                    next = Instant::now();
+                    continue;
                 }
-                next = Instant::now();
-                continue;
             }
 
             if let Some(b) = backdrop {
                 if IsWindow(Some(b)).as_bool() {
-                    sync_backdrop_overlay(hwnd, b, width, height);
+                    backdrop_cache.sync(hwnd, b, width, height);
                 }
             }
 
@@ -1259,14 +1393,18 @@ unsafe fn run(
                 ctx.UpdateSubresource(&cell_tex, 0, None, screen.as_ptr().cast(), cols * 2, 0);
                 ctx.OMSetRenderTargets(Some(&[target.clone()]), None);
                 ctx.Draw(3, 0);
-                swap.Present(0, DXGI_PRESENT(0)).ok()?;
+                let phr = swap.Present(0, DXGI_PRESENT(0));
+                if is_device_lost(phr) {
+                    device_lost = true;
+                    continue;
+                }
             }
             if first_frame {
                 first_frame = false;
+                show_wallpaper_window(hwnd, backdrop, width, height);
                 if animate && anim_start.is_none() {
                     anim_start = Some(Instant::now());
                 }
-                trim_working_set();
                 if let Some(tx) = ready.take() {
                     let _ = tx.send(Ok(()));
                 }
@@ -1286,6 +1424,7 @@ unsafe fn run(
         }
     })();
 
+    set_active_path(PATH_IDLE);
     drop(target);
     drop(cell_tex);
     drop(cbuffer);

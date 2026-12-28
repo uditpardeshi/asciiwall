@@ -1,8 +1,12 @@
 ; Inno Setup script for asciiwall (per-user install, no admin rights required)
+; Place ffmpeg.exe and FFMPEG_LICENSE.txt in dist\ (or pass /DFFMPEG_DIR=path to ISCC).
 #define MyAppName "asciiwall"
-#define MyAppVersion "1.2.2"
+#define MyAppVersion "2.0.0"
 #define MyAppExeName "asciiwall.exe"
 #define MyAppURL "https://github.com/uditpardeshi/asciiwall"
+#ifndef FFMPEG_DIR
+  #define FFMPEG_DIR "dist"
+#endif
 
 [Setup]
 AppId={{8E9A7B2C-4F1D-4A3E-9C6B-1D2E3F4A5B6C}
@@ -10,7 +14,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=uditpardeshi
 AppPublisherURL={#MyAppURL}
-DefaultDirName=C:\{#MyAppName}
+DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 SetupIconFile=app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -33,8 +37,8 @@ Name: "autostart"; Description: "Start {#MyAppName} automatically when Windows s
 [Files]
 Source: "target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\Users\Udit\Documents\ffmpeg\bin\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\Users\Udit\Documents\ffmpeg\LICENSE"; DestName: "FFMPEG_LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FFMPEG_DIR}\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#FFMPEG_DIR}\FFMPEG_LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"

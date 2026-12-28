@@ -96,6 +96,25 @@ pub fn find_ffmpeg() -> std::path::PathBuf {
     std::path::PathBuf::from("ffmpeg")
 }
 
+/// Returns true when a usable `ffmpeg.exe` binary is found locally, in Documents, or on PATH.
+pub fn ffmpeg_available() -> bool {
+    let p = find_ffmpeg();
+    if p.is_file() {
+        return true;
+    }
+    let mut cmd = Command::new(&p);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
 pub fn pack(input: &str, output: &str, cols: u16, rows: u16, fps: u16) -> Result<(), Error> {
     let never = AtomicBool::new(false);
     pack_with_progress(input, output, cols, rows, fps, &never, |_| {})
@@ -119,7 +138,7 @@ pub fn pack_with_progress<F: FnMut(u32)>(
         "-v",
         "error",
         "-threads",
-        "0",
+        "2",
         "-i",
         input,
         "-vf",
@@ -128,20 +147,24 @@ pub fn pack_with_progress<F: FnMut(u32)>(
         "rawvideo",
         "-",
     ])
-    .stdout(Stdio::piped());
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
-    let mut ffmpeg = cmd
-        .spawn()
-        .map_err(|e| format!("cannot run ffmpeg (is ffmpeg installed and on PATH?): {e}"))?;
+    let mut ffmpeg = cmd.spawn().map_err(|e| {
+        format!("ffmpeg.exe not found ({e}). Keep ffmpeg.exe beside asciiwall.exe to convert videos to ASCII.")
+    })?;
     let mut pipe = BufReader::with_capacity(
         256 * 1024,
         ffmpeg.stdout.take().ok_or("no ffmpeg output")?,
     );
+    let stderr_handle = ffmpeg.stderr.take();
 
     let tmp_out = format!("{output}.part");
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, File::create(&tmp_out)?);
@@ -176,7 +199,6 @@ pub fn pack_with_progress<F: FnMut(u32)>(
             let g = raw[i * 3 + 1];
             let b = raw[i * 3 + 2];
             let luma = (77 * r as usize + 150 * g as usize + 29 * b as usize) >> 8;
-            // Gentle perceptual lift so shadow details keep distinct ASCII characters.
             let boosted = ((luma * 290) >> 8).min(255);
             let ch = ((boosted * ramp_len) >> 8).min(ramp_len - 1) as u16;
             let r4 = ((r as i16 + dither).clamp(0, 255) >> 4) as u16;
@@ -197,15 +219,30 @@ pub fn pack_with_progress<F: FnMut(u32)>(
             on_frame(count);
         }
     }
-    if !ffmpeg.wait()?.success() || count == 0 {
+
+    let status = ffmpeg.wait()?;
+    let mut err_text = String::new();
+    if let Some(mut se) = stderr_handle {
+        let mut buf = [0u8; 512];
+        if let Ok(n) = se.read(&mut buf) {
+            err_text = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        }
+    }
+    if !status.success() || count == 0 {
         drop(out);
         let _ = std::fs::remove_file(&tmp_out);
+        if !err_text.is_empty() {
+            return Err(format!("ffmpeg error: {err_text}").into());
+        }
         return Err("ffmpeg failed or video has no frames".into());
     }
     out.seek(SeekFrom::Start(10))?;
     out.write_all(&count.to_le_bytes())?;
     out.flush()?;
     drop(out);
+    if std::path::Path::new(output).exists() {
+        let _ = std::fs::remove_file(output);
+    }
     std::fs::rename(&tmp_out, output)?;
     println!("{output}: {count} frames, {cols}x{rows} @ {fps} fps (color 3D)");
     Ok(())
