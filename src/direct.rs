@@ -28,12 +28,13 @@ use crate::config::{
     DEFAULT_SCREEN_CACHE_LIMIT_BYTES,
 };
 use crate::pack::{ffmpeg_available, find_ffmpeg, Error, RAMP16};
+use crate::desktop::{
+    attach_desktop_window, desktop_icons_visible, primary_monitor_rect, BackdropCache,
+};
 use crate::play::{
-    apply_window_opacity, compile_cached, desktop_icons_visible, desktop_window, glyph_atlas,
-    has_shell_backdrop, is_device_lost, log_line, set_active_path, should_pause,
-    show_wallpaper_window, sync_native_desktop_zorder, BackdropCache, PausePolicy, PlayHandle,
-    SelectionTracker, ANIM_DURATION_SECS, PATH_HW_NV12, PATH_IDLE, PATH_RGB32, PATH_STILL,
-    PATH_SW_NV12,
+    compile_cached, glyph_atlas, is_device_lost, log_line, set_active_path, should_pause,
+    PausePolicy, PlayHandle, SelectionTracker, ANIM_DURATION_SECS, PATH_HW_NV12, PATH_IDLE,
+    PATH_RGB32, PATH_STILL, PATH_SW_NV12,
 };
 
 pub fn is_gif(path: &Path) -> bool {
@@ -42,11 +43,13 @@ pub fn is_gif(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
 
-/// Returns the monitor's exact resolution rounded to multiples of 16 (prevents H.264 green padding strip).
+/// Returns the primary monitor's full physical resolution rounded down to multiples of 16
+/// (prevents H.264 green padding strip).
 pub fn monitor_aligned_size() -> (u32, u32) {
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(640) as u32;
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(360) as u32;
+        let mon = primary_monitor_rect();
+        let sw = (mon.right - mon.left).max(640) as u32;
+        let sh = (mon.bottom - mon.top).max(360) as u32;
         ((sw & !15).max(640), (sh & !15).max(368))
     }
 }
@@ -799,10 +802,12 @@ pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) 
             if stop_clone.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok((hwnd, _backdrop)) = desktop_window(width, height, alpha) else {
+            let Ok(host) = attach_desktop_window(alpha) else {
                 let _ = set_still_wallpaper(&path);
                 return;
             };
+            let hwnd = host.hwnd;
+            let (width, height) = (host.width(), host.height());
             let Ok((swap, device, ctx, target)) = create_d3d_device_and_swap(hwnd, width, height, false) else {
                 let _ = DestroyWindow(hwnd);
                 let _ = set_still_wallpaper(&path);
@@ -875,7 +880,7 @@ pub fn spawn_still_reveal(path: std::path::PathBuf, brightness: f32, alpha: u8) 
                 let _ = swap.Present(0, DXGI_PRESENT(0));
                 if !shown {
                     shown = true;
-                    show_wallpaper_window(hwnd, _backdrop, width, height);
+                    host.reveal();
                 }
                 if t >= 0.85 && !native_set {
                     native_set = true;
@@ -1248,16 +1253,25 @@ unsafe fn run_direct(
 
     let res = (|| -> Result<(), Error> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let (mut width, mut height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let mut last_alpha = opts.alpha_byte();
         let mut last_brightness = opts.brightness_scale();
         let mut last_icons_vis = desktop_icons_visible();
         let mut anim_start: Option<Instant> = None;
         let initial_anim_t = if animate { 0.0 } else { 1.0 };
         let hw_video = !sw_decode;
-        let (mut hwnd, mut backdrop) = desktop_window(width, height, last_alpha)?;
-        let (mut swap, mut device, mut ctx, mut target) =
-            create_d3d_device_and_swap(hwnd, width, height, hw_video)?;
+        let mut host = attach_desktop_window(last_alpha)?;
+        let (mut width, mut height) = (host.width(), host.height());
+        let mut hwnd = host.hwnd;
+        let mut backdrop = host.backdrop;
+        let (mut swap, mut device, mut ctx, mut target) = match create_d3d_device_and_swap(hwnd, width, height, hw_video) {
+            Ok(v) => v,
+            Err(e) => {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(e);
+            }
+        };
 
         let (mut reader, mut vid_w, mut vid_h, mut fps, mut is_nv12, mut is_dxgi_nv12) =
             open_mf_reader(path, &device, hw_video)?;
@@ -1320,21 +1334,14 @@ unsafe fn run_direct(
             let alpha_now = opts.alpha_byte();
             if alpha_now != last_alpha {
                 last_alpha = alpha_now;
-                apply_window_opacity(hwnd, alpha_now);
+                host.apply_opacity(alpha_now);
             }
 
-            // Throttle cross-process shell/display checks to once per second so Explorer is never spammed.
+            // Watchdog + TaskbarCreated / WM_DISPLAYCHANGE / WM_DPICHANGED recovery.
             if device_lost || last_shell_check.elapsed() >= Duration::from_secs(1) {
                 last_shell_check = Instant::now();
-                let (cur_w, cur_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-                let icons_vis = desktop_icons_visible();
-                let icons_changed = icons_vis != last_icons_vis;
-                if icons_changed {
-                    last_icons_vis = icons_vis;
-                }
-                let backdrop_lost = backdrop.is_some_and(|b| !IsWindow(Some(b)).as_bool());
-                let backdrop_appeared = backdrop.is_none() && has_shell_backdrop();
-                if device_lost || !IsWindow(Some(hwnd)).as_bool() || cur_w != width || cur_h != height || backdrop_lost || backdrop_appeared || icons_changed {
+                let healthy = !device_lost && host.check_healthy(&mut last_icons_vis);
+                if !healthy {
                     if device_lost {
                         log_line("direct: D3D11 device lost, recreating pipeline");
                         device_lost = false;
@@ -1343,11 +1350,12 @@ unsafe fn run_direct(
                         let _ = DestroyWindow(hwnd);
                     }
                     std::thread::sleep(Duration::from_millis(400));
-                    width = cur_w;
-                    height = cur_h;
-                    if let Ok((new_hwnd, new_backdrop)) = desktop_window(width, height, last_alpha) {
-                        hwnd = new_hwnd;
-                        backdrop = new_backdrop;
+                    if let Ok(new_host) = attach_desktop_window(last_alpha) {
+                        host = new_host;
+                        hwnd = host.hwnd;
+                        backdrop = host.backdrop;
+                        width = host.width();
+                        height = host.height();
                         backdrop_cache = BackdropCache::new();
                         if let Ok((s, d, c, t)) = create_d3d_device_and_swap(hwnd, width, height, hw_video) {
                             swap = s;
@@ -1394,10 +1402,8 @@ unsafe fn run_direct(
 
             if let Some(b) = backdrop {
                 if IsWindow(Some(b)).as_bool() {
-                    backdrop_cache.sync(hwnd, b, width, height);
+                    backdrop_cache.sync(hwnd, b, host.monitor_rect);
                 }
-            } else if last_shell_check.elapsed() >= Duration::from_millis(800) {
-                sync_native_desktop_zorder(hwnd);
             }
 
             let anim_t = match anim_start {
@@ -1678,7 +1684,7 @@ unsafe fn run_direct(
 
                         if first_frame && has_frame {
                             first_frame = false;
-                            show_wallpaper_window(hwnd, backdrop, width, height);
+                            host.reveal();
                             if animate && anim_start.is_none() {
                                 anim_start = Some(Instant::now());
                             }

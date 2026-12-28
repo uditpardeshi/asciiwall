@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod config;
 #[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
 mod direct;
 mod pack;
 #[cfg(windows)]
@@ -27,6 +29,14 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
