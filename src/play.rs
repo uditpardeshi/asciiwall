@@ -688,8 +688,10 @@ pub unsafe fn desktop_window(
     let icons = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).ok();
     let child_worker = FindWindowExW(Some(progman), None, w!("WorkerW"), None).ok();
     let (parent, use_layered) = match (icons, child_worker) {
-        (_, Some(w)) => (w, true),
-        (Some(_), None) => (progman, true),
+        // Windows 11 24H2/25H2/26H2: SHELLDLL_DefView and WorkerW are siblings under Progman.
+        // Always parent directly to Progman and sit BETWEEN SHELLDLL_DefView (above) and WorkerW (below).
+        (Some(_), _) => (progman, true),
+        (None, Some(w)) => (w, true),
         (None, None) => {
             let mut worker = HWND::default();
             let _ = EnumWindows(Some(find_icons), LPARAM(&mut worker as *mut _ as isize));
@@ -745,11 +747,25 @@ pub unsafe fn desktop_window(
         height,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     )?;
+    if parent == progman {
+        if let Some(w) = child_worker {
+            let _ = SetWindowPos(
+                w,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
 
     log_line(&format!(
-        "desktop_window: progman={:?} icons={:?} parent={:?} hwnd={:?} size={}x{} layered={}",
+        "desktop_window: progman={:?} icons={:?} child_worker={:?} parent={:?} hwnd={:?} size={}x{} layered={}",
         progman.0,
         icons.map(|h| h.0),
+        child_worker.map(|h| h.0),
         parent.0,
         hwnd.0,
         width,
