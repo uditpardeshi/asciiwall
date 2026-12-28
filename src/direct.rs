@@ -31,8 +31,9 @@ use crate::pack::{ffmpeg_available, find_ffmpeg, Error, RAMP16};
 use crate::play::{
     apply_window_opacity, compile_cached, desktop_icons_visible, desktop_window, glyph_atlas,
     has_shell_backdrop, is_device_lost, log_line, set_active_path, should_pause,
-    show_wallpaper_window, BackdropCache, PausePolicy, PlayHandle, SelectionTracker,
-    ANIM_DURATION_SECS, PATH_HW_NV12, PATH_IDLE, PATH_RGB32, PATH_STILL, PATH_SW_NV12,
+    show_wallpaper_window, sync_native_desktop_zorder, BackdropCache, PausePolicy, PlayHandle,
+    SelectionTracker, ANIM_DURATION_SECS, PATH_HW_NV12, PATH_IDLE, PATH_RGB32, PATH_STILL,
+    PATH_SW_NV12,
 };
 
 pub fn is_gif(path: &Path) -> bool {
@@ -1395,6 +1396,8 @@ unsafe fn run_direct(
                 if IsWindow(Some(b)).as_bool() {
                     backdrop_cache.sync(hwnd, b, width, height);
                 }
+            } else if last_shell_check.elapsed() >= Duration::from_millis(800) {
+                sync_native_desktop_zorder(hwnd);
             }
 
             let anim_t = match anim_start {

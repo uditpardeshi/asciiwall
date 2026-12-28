@@ -589,6 +589,76 @@ impl BackdropCache {
     }
 }
 
+/// Keeps a native `Progman` child wallpaper strictly between `SHELLDLL_DefView` (above)
+/// and every `WorkerW` static-wallpaper sibling (below) on Windows 11 24H2/25H2/26H2.
+/// Instant in-process/kernel z-order check with zero Explorer IPC.
+pub unsafe fn sync_native_desktop_zorder(hwnd: HWND) {
+    let Ok(parent) = GetParent(hwnd) else { return };
+    if parent.is_invalid() {
+        return;
+    }
+    let Ok(progman) = FindWindowW(w!("Progman"), None) else { return };
+    if parent != progman {
+        return;
+    }
+    let Ok(icons) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) else {
+        return;
+    };
+    let next_below_icons = GetWindow(icons, GW_HWNDNEXT).unwrap_or_default();
+    if next_below_icons != hwnd {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(icons),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    // Push every WorkerW child of Progman strictly below our live wallpaper layer.
+    let mut prev: Option<HWND> = None;
+    for _ in 0..8 {
+        match FindWindowExW(Some(progman), prev, w!("WorkerW"), None) {
+            Ok(w) if !w.is_invalid() => {
+                if GetWindow(hwnd, GW_HWNDNEXT).unwrap_or_default() != w {
+                    let _ = SetWindowPos(
+                        w,
+                        Some(hwnd),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                prev = Some(w);
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Logs the child z-order inside `Progman` (top to bottom) for diagnostics on new Windows builds.
+unsafe fn log_progman_children(progman: HWND, our_hwnd: HWND) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut name = [0u16; 64];
+    let mut cur = GetWindow(progman, GW_CHILD).ok();
+    for _ in 0..12 {
+        let Some(h) = cur else { break };
+        if h.is_invalid() {
+            break;
+        }
+        let len = GetClassNameW(h, &mut name) as usize;
+        let cls = String::from_utf16_lossy(&name[..len]);
+        let vis = u8::from(IsWindowVisible(h).as_bool());
+        let tag = if h == our_hwnd { "*" } else { "" };
+        parts.push(format!("{tag}{cls}({:?},v={vis})", h.0));
+        cur = GetWindow(h, GW_HWNDNEXT).ok();
+    }
+    log_line(&format!("progman z-order (top->bot): {}", parts.join(" > ")));
+}
+
 /// Reveals the wallpaper window only after its first frame is rendered so DWM can never
 /// ghost a newly created blank window during D3D11/Media Foundation initialization.
 pub unsafe fn show_wallpaper_window(hwnd: HWND, backdrop: Option<HWND>, sw: i32, sh: i32) {
@@ -596,6 +666,8 @@ pub unsafe fn show_wallpaper_window(hwnd: HWND, backdrop: Option<HWND>, sw: i32,
         if IsWindow(Some(b)).as_bool() {
             sync_backdrop_overlay(hwnd, b, sw, sh);
         }
+    } else {
+        sync_native_desktop_zorder(hwnd);
     }
     let _ = ShowWindow(hwnd, SW_SHOWNA);
 }
@@ -748,17 +820,8 @@ pub unsafe fn desktop_window(
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     )?;
     if parent == progman {
-        if let Some(w) = child_worker {
-            let _ = SetWindowPos(
-                w,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        sync_native_desktop_zorder(hwnd);
+        log_progman_children(progman, hwnd);
     }
 
     log_line(&format!(
@@ -1352,6 +1415,8 @@ unsafe fn run(
                 if IsWindow(Some(b)).as_bool() {
                     backdrop_cache.sync(hwnd, b, width, height);
                 }
+            } else if last_shell_check.elapsed() >= Duration::from_millis(800) {
+                sync_native_desktop_zorder(hwnd);
             }
 
             let anim_t = match anim_start {
