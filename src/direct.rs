@@ -969,10 +969,10 @@ unsafe fn create_d3d_device_and_swap(
         },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 1,
+        BufferCount: 2,
         OutputWindow: hwnd,
         Windowed: true.into(),
-        SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         Flags: 0,
     };
     let flags = if hw_video {

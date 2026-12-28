@@ -789,9 +789,11 @@ pub unsafe fn desktop_window(
     let mut origin = [POINT { x: 0, y: 0 }];
     MapWindowPoints(None, Some(parent), &mut origin);
 
-    // Windows 11 24H2/25H2 requires WS_EX_LAYERED on child windows hosted inside Progman/WorkerW
-    // so D3D11/DXGI frames composite properly behind SHELLDLL_DefView.
-    let ex_style = if use_layered || alpha < 255 { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+    // With DXGI_SWAP_EFFECT_FLIP_DISCARD, an opaque Progman child composites directly
+    // without WS_EX_LAYERED (avoids 26H2 layered+D3D11 conflicts and saves 8-32 MB DWM surface).
+    // WS_EX_LAYERED + LWA_ALPHA is still applied whenever opacity < 100%.
+    let use_lwa = alpha < 255;
+    let ex_style = if use_lwa { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
     let hwnd = CreateWindowExW(
         ex_style,
         w!("asciiwall"),
@@ -806,9 +808,10 @@ pub unsafe fn desktop_window(
         Some(instance),
         None,
     )?;
-    if use_layered || alpha < 255 {
+    if use_lwa {
         SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)?;
     }
+    let _ = use_layered;
     let insert_after = if parent == progman { icons.unwrap_or(HWND_TOP) } else { HWND_TOP };
     SetWindowPos(
         hwnd,
@@ -833,7 +836,7 @@ pub unsafe fn desktop_window(
         hwnd.0,
         width,
         height,
-        use_layered || alpha < 255
+        use_lwa
     ));
     Ok((hwnd, None))
 }
@@ -1198,10 +1201,10 @@ unsafe fn create_d3d_pipeline(
         },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 1,
+        BufferCount: 2,
         OutputWindow: hwnd,
         Windowed: true.into(),
-        SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         Flags: 0,
     };
     let (mut swap, mut device, mut ctx) = (None, None, None);
