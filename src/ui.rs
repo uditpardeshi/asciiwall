@@ -74,11 +74,12 @@ const ID_SET_BRIGHTNESS: isize = 306;
 const ID_SET_OPACITY: isize = 307;
 const ID_SET_FPS_CAP: isize = 308;
 const ID_SET_SELBOX: isize = 309;
-const ID_SET_COVER: isize = 310;
 const ID_SET_LOGS: isize = 311;
 const ID_SET_CANCEL: isize = 312;
 const ID_SET_SAVE: isize = 313;
 const ID_SET_TITLE: isize = 314;
+const ID_SET_SW_DECODE: isize = 315;
+const ID_SET_APPLY_ANIM: isize = 316;
 
 const WM_PACK_PROGRESS: u32 = WM_APP + 1;
 const WM_PACK_DONE: u32 = WM_APP + 2;
@@ -164,7 +165,8 @@ struct SettingsState {
     pause_on_battery: bool,
     pause_on_fullscreen: bool,
     selection_box: bool,
-    keep_above_cover: bool,
+    sw_decode: bool,
+    apply_anim: bool,
     default_mode_idx: usize,
     brightness_idx: usize,
     opacity_idx: usize,
@@ -1070,7 +1072,7 @@ unsafe fn start_conversion(state: &mut AppState, idx: usize) {
     });
 }
 
-unsafe fn apply_item(state: &mut AppState, idx: usize) {
+unsafe fn apply_item(state: &mut AppState, idx: usize, allow_anim: bool) {
     if idx >= state.library.len() || state.converting {
         return;
     }
@@ -1078,8 +1080,32 @@ unsafe fn apply_item(state: &mut AppState, idx: usize) {
 
     let item = state.library[idx].clone();
     let opts = Arc::clone(&state.live_opts);
+    let animate = allow_anim && state.config.apply_anim;
+
+    if animate {
+        // Minimize all open windows and keep them minimized so the desktop reveal is visible.
+        play::minimize_all_windows();
+        if state.ui_built && IsWindowVisible(state.hwnd).as_bool() {
+            let _ = ShowWindow(state.hwnd, SW_MINIMIZE);
+        }
+    }
 
     if direct::is_still_image(&item.source_path) {
+        if animate {
+            let br = state.live_opts.brightness_scale();
+            let alpha = state.live_opts.alpha_byte();
+            direct::spawn_still_reveal(item.source_path.clone(), br, alpha);
+            state.config.last_source = Some(item.source_path);
+            state.config.last_mode = WallpaperMode::Original;
+            save_config(&state.config);
+            if state.ui_built {
+                set_text(
+                    state.status_lbl,
+                    &format!("Applying still image \"{}\" with ASCII reveal...", item.name),
+                );
+            }
+            return;
+        }
         match direct::set_still_wallpaper(&item.source_path) {
             Ok(()) => {
                 state.config.last_source = Some(item.source_path);
@@ -1098,7 +1124,7 @@ unsafe fn apply_item(state: &mut AppState, idx: usize) {
     }
 
     if item.mode == WallpaperMode::Original {
-        match direct::spawn(item.source_path.to_string_lossy().into_owned(), opts) {
+        match direct::spawn(item.source_path.to_string_lossy().into_owned(), opts, animate) {
             Ok(handle) => {
                 state.player = Some(handle);
                 if state.ui_built {
@@ -1141,7 +1167,7 @@ unsafe fn apply_item(state: &mut AppState, idx: usize) {
     if let Some(asc) = &item.asc_path {
         if asc.is_file() {
             let color = COLORS[item.color_idx.min(COLORS.len() - 1)].1;
-            match play::spawn(asc.to_string_lossy().into_owned(), color, opts) {
+            match play::spawn(asc.to_string_lossy().into_owned(), color, opts, animate) {
                 Ok(handle) => {
                     state.player = Some(handle);
                     if state.ui_built {
@@ -1232,7 +1258,7 @@ unsafe fn on_add_wallpaper(state: &mut AppState) {
     save_library(&state.library);
     refresh_list(state, Some(new_idx));
     sync_right_panel(state);
-    apply_item(state, new_idx);
+    apply_item(state, new_idx, true);
 }
 
 unsafe fn find_brightness_idx(v: u8) -> usize {
@@ -1329,9 +1355,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             mk_lbl(lbl, 36, y + 10, 224, 20, st.font_body, 0);
             mk_owner(w!(""), 264, y + 4, 178, 30, id);
         }
-        let toggle_rows_2: [(PCWSTR, isize, i32); 2] = [
-            (w!("Blue desktop drag-selection box"), ID_SET_SELBOX, 430),
-            (w!("Custom taskbar compatibility (rustyfiles)"), ID_SET_COVER, 468),
+        let toggle_rows_2: [(PCWSTR, isize, i32); 3] = [
+            (w!("Software video decoding (lower RAM commit)"), ID_SET_SW_DECODE, 430),
+            (w!("Play ASCII reveal animation on apply"), ID_SET_APPLY_ANIM, 468),
+            (w!("Blue desktop drag-selection box"), ID_SET_SELBOX, 506),
         ];
         for (lbl, id, y) in toggle_rows_2 {
             mk_lbl(lbl, 36, y + 10, 340, 20, st.font_body, 0);
@@ -1339,9 +1366,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
 
         // Bottom actions
-        mk_owner(w!("Open Logs"), 24, 524, 96, 32, ID_SET_LOGS);
-        mk_owner(w!("Cancel"), 266, 524, 88, 32, ID_SET_CANCEL);
-        mk_owner(w!("Save"), 366, 524, 90, 32, ID_SET_SAVE);
+        mk_owner(w!("Open Logs"), 24, 562, 96, 32, ID_SET_LOGS);
+        mk_owner(w!("Cancel"), 266, 562, 88, 32, ID_SET_CANCEL);
+        mk_owner(w!("Save"), 366, 562, 90, 32, ID_SET_SAVE);
         return LRESULT(0);
     }
 
@@ -1370,9 +1397,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
 
             // Card 2: Playback & Desktop
-            let c2 = RECT { left: sc(20), top: sc(278), right: sc(458), bottom: sc(506) };
+            let c2 = RECT { left: sc(20), top: sc(278), right: sc(458), bottom: sc(544) };
             draw_round_box(hdc, c2, CLR_CARD, CLR_BORDER, sc(12));
-            for y in [316, 354, 392, 430, 468] {
+            for y in [316, 354, 392, 430, 468, 506] {
                 let d = RECT { left: sc(36), top: sc(y), right: sc(442), bottom: sc(y) + 1 };
                 FillRect(hdc, &d, div_br);
             }
@@ -1389,7 +1416,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let dpi = GetDpiForSystem() as i32;
             let sc = |v: i32| v * dpi / 96;
             let in_c1 = pt[0].y >= sc(90) && pt[0].y < sc(242);
-            let in_c2 = pt[0].y >= sc(278) && pt[0].y < sc(506);
+            let in_c2 = pt[0].y >= sc(278) && pt[0].y < sc(544);
             let cid = GetDlgCtrlID(ctrl) as isize;
             if in_c1 || in_c2 {
                 let _ = SetTextColor(hdc, COLORREF(CLR_TEXT));
@@ -1410,8 +1437,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_SET_RESTORE => draw_pill_toggle(dis, st.restore_on_startup, CLR_CARD),
                 ID_SET_BATTERY => draw_pill_toggle(dis, st.pause_on_battery, CLR_CARD),
                 ID_SET_FULLSCREEN => draw_pill_toggle(dis, st.pause_on_fullscreen, CLR_CARD),
+                ID_SET_SW_DECODE => draw_pill_toggle(dis, st.sw_decode, CLR_CARD),
+                ID_SET_APPLY_ANIM => draw_pill_toggle(dis, st.apply_anim, CLR_CARD),
                 ID_SET_SELBOX => draw_pill_toggle(dis, st.selection_box, CLR_CARD),
-                ID_SET_COVER => draw_pill_toggle(dis, st.keep_above_cover, CLR_CARD),
                 ID_SET_DEF_MODE => draw_dropdown_button(dis, MODE_LABELS[st.default_mode_idx], st.font_body, CLR_CARD),
                 ID_SET_BRIGHTNESS => draw_dropdown_button(dis, BRIGHTNESS_OPTS[st.brightness_idx].0, st.font_body, CLR_CARD),
                 ID_SET_OPACITY => draw_dropdown_button(dis, OPACITY_OPTS[st.opacity_idx].0, st.font_body, CLR_CARD),
@@ -1436,8 +1464,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_SET_RESTORE => flip(&mut st.restore_on_startup, id),
                 ID_SET_BATTERY => flip(&mut st.pause_on_battery, id),
                 ID_SET_FULLSCREEN => flip(&mut st.pause_on_fullscreen, id),
+                ID_SET_SW_DECODE => flip(&mut st.sw_decode, id),
+                ID_SET_APPLY_ANIM => flip(&mut st.apply_anim, id),
                 ID_SET_SELBOX => flip(&mut st.selection_box, id),
-                ID_SET_COVER => flip(&mut st.keep_above_cover, id),
                 ID_SET_DEF_MODE => {
                     if let Ok(btn) = GetDlgItem(Some(hwnd), id as i32) {
                         show_dark_dropdown(app.inst, hwnd, btn, id, &MODE_LABELS, st.default_mode_idx, st.font_body);
@@ -1481,7 +1510,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     app.config.pause_on_battery = st.pause_on_battery;
                     app.config.pause_on_fullscreen = st.pause_on_fullscreen;
                     app.config.selection_box = st.selection_box;
-                    app.config.keep_above_cover = st.keep_above_cover;
+                    app.config.sw_decode = st.sw_decode;
+                    app.config.apply_anim = st.apply_anim;
                     app.config.default_mode = if st.default_mode_idx == 0 {
                         WallpaperMode::Original
                     } else {
@@ -1553,7 +1583,7 @@ unsafe fn open_settings(state: &mut AppState) {
 
     let dpi = GetDpiForSystem() as i32;
     let w = 492 * dpi / 96;
-    let h = 612 * dpi / 96;
+    let h = 650 * dpi / 96;
     let mut pr = RECT::default();
     let _ = GetWindowRect(state.hwnd, &mut pr);
     let x = (pr.left + ((pr.right - pr.left) - w) / 2).max(16);
@@ -1567,7 +1597,8 @@ unsafe fn open_settings(state: &mut AppState) {
         pause_on_battery: state.config.pause_on_battery,
         pause_on_fullscreen: state.config.pause_on_fullscreen,
         selection_box: state.config.selection_box,
-        keep_above_cover: state.config.keep_above_cover,
+        sw_decode: state.config.sw_decode,
+        apply_anim: state.config.apply_anim,
         default_mode_idx: if state.config.default_mode == WallpaperMode::Original { 0 } else { 1 },
         brightness_idx: find_brightness_idx(state.config.brightness),
         opacity_idx: find_opacity_idx(state.config.opacity),
@@ -1788,7 +1819,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 ID_APPLY_BTN => {
                     if let Some(idx) = list_index(state.list_box) {
-                        apply_item(state, idx);
+                        apply_item(state, idx, true);
                     }
                 }
                 ID_PAUSE_BTN => {
@@ -1860,7 +1891,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         save_library(&state.library);
                         let _ = InvalidateRect(Some(state.color_btn), None, false);
                         if state.player.is_some() && state.library[idx].mode == WallpaperMode::Ascii {
-                            apply_item(state, idx);
+                            apply_item(state, idx, false);
                         }
                     }
                     _ => {}
@@ -1893,7 +1924,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if res.item_idx < state.library.len() {
                         state.library[res.item_idx].asc_path = Some(asc_path);
                         save_library(&state.library);
-                        apply_item(state, res.item_idx);
+                        apply_item(state, res.item_idx, true);
                     }
                 }
                 Err(err) => set_text(state.status_lbl, &format!("Conversion: {err}")),
@@ -2030,14 +2061,19 @@ pub fn run_app(autostart: bool) -> Result<(), Error> {
             if state.config.restore_on_startup {
                 if let Some(src) = state.config.last_source.clone() {
                     if let Some(idx) = state.library.iter().position(|it| it.source_path == src) {
-                        apply_item(state, idx);
+                        apply_item(state, idx, true);
                     } else if let Some(asc) = state.config.last_asc.clone() {
                         if asc.is_file() {
+                            let animate = state.config.apply_anim;
+                            if animate {
+                                play::minimize_all_windows();
+                            }
                             let color = COLORS[state.config.last_color.min(COLORS.len() - 1)].1;
                             if let Ok(handle) = play::spawn(
                                 asc.to_string_lossy().into_owned(),
                                 color,
                                 Arc::clone(&state.live_opts),
+                                animate,
                             ) {
                                 state.player = Some(handle);
                             }

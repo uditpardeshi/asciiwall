@@ -1,6 +1,6 @@
 ; Inno Setup script for asciiwall (per-user install, no admin rights required)
 #define MyAppName "asciiwall"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppExeName "asciiwall.exe"
 #define MyAppURL "https://github.com/uditpardeshi/asciiwall"
 

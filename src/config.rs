@@ -43,7 +43,8 @@ pub struct AppConfig {
     pub autostart: bool,
     pub restore_on_startup: bool,
     pub selection_box: bool,
-    pub keep_above_cover: bool,
+    pub sw_decode: bool,
+    pub apply_anim: bool,
     pub opacity: u8,
     pub brightness: u8,
     pub fps_cap: u16,
@@ -62,7 +63,8 @@ impl Default for AppConfig {
             autostart: false,
             restore_on_startup: true,
             selection_box: true,
-            keep_above_cover: true,
+            sw_decode: false,
+            apply_anim: true,
             opacity: 100,
             brightness: 100,
             fps_cap: 0,
@@ -80,7 +82,7 @@ pub struct LiveOptions {
     pub pause_on_battery: AtomicBool,
     pub pause_on_fullscreen: AtomicBool,
     pub selection_box: AtomicBool,
-    pub keep_above_cover: AtomicBool,
+    pub sw_decode: AtomicBool,
     pub opacity: AtomicU8,
     pub brightness: AtomicU8,
     pub fps_cap: AtomicU16,
@@ -92,7 +94,7 @@ impl LiveOptions {
             pause_on_battery: AtomicBool::new(cfg.pause_on_battery),
             pause_on_fullscreen: AtomicBool::new(cfg.pause_on_fullscreen),
             selection_box: AtomicBool::new(cfg.selection_box),
-            keep_above_cover: AtomicBool::new(cfg.keep_above_cover),
+            sw_decode: AtomicBool::new(cfg.sw_decode),
             opacity: AtomicU8::new(cfg.opacity.clamp(30, 100)),
             brightness: AtomicU8::new(cfg.brightness.clamp(40, 160)),
             fps_cap: AtomicU16::new(cfg.fps_cap),
@@ -103,7 +105,7 @@ impl LiveOptions {
         self.pause_on_battery.store(cfg.pause_on_battery, Ordering::Relaxed);
         self.pause_on_fullscreen.store(cfg.pause_on_fullscreen, Ordering::Relaxed);
         self.selection_box.store(cfg.selection_box, Ordering::Relaxed);
-        self.keep_above_cover.store(cfg.keep_above_cover, Ordering::Relaxed);
+        self.sw_decode.store(cfg.sw_decode, Ordering::Relaxed);
         self.opacity.store(cfg.opacity.clamp(30, 100), Ordering::Relaxed);
         self.brightness.store(cfg.brightness.clamp(40, 160), Ordering::Relaxed);
         self.fps_cap.store(cfg.fps_cap, Ordering::Relaxed);
@@ -165,7 +167,8 @@ pub fn load_config() -> AppConfig {
             "autostart" => cfg.autostart = v == "1",
             "restore_on_startup" => cfg.restore_on_startup = v != "0",
             "selection_box" => cfg.selection_box = v != "0",
-            "keep_above_cover" => cfg.keep_above_cover = v != "0",
+            "sw_decode" => cfg.sw_decode = v == "1",
+            "apply_anim" => cfg.apply_anim = v != "0",
             "opacity" => cfg.opacity = v.parse::<u8>().unwrap_or(100).clamp(30, 100),
             "brightness" => cfg.brightness = v.parse::<u8>().unwrap_or(100).clamp(40, 160),
             "fps_cap" => cfg.fps_cap = v.parse::<u16>().unwrap_or(0),
@@ -187,7 +190,8 @@ pub fn save_config(cfg: &AppConfig) {
     out.push_str(&format!("autostart={}\n", u8::from(cfg.autostart)));
     out.push_str(&format!("restore_on_startup={}\n", u8::from(cfg.restore_on_startup)));
     out.push_str(&format!("selection_box={}\n", u8::from(cfg.selection_box)));
-    out.push_str(&format!("keep_above_cover={}\n", u8::from(cfg.keep_above_cover)));
+    out.push_str(&format!("sw_decode={}\n", u8::from(cfg.sw_decode)));
+    out.push_str(&format!("apply_anim={}\n", u8::from(cfg.apply_anim)));
     out.push_str(&format!("opacity={}\n", cfg.opacity.clamp(30, 100)));
     out.push_str(&format!("brightness={}\n", cfg.brightness.clamp(40, 160)));
     out.push_str(&format!("fps_cap={}\n", cfg.fps_cap));
