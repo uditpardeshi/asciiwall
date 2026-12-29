@@ -137,7 +137,13 @@ impl DesktopHost {
     }
 
     /// Enforces strict Z-order without any Explorer IPC.
+    /// Never reveals a hidden window before `reveal()` is called after frame 1.
     pub unsafe fn enforce_zorder(&self) {
+        let show_flag = if IsWindowVisible(self.hwnd).as_bool() {
+            SWP_SHOWWINDOW
+        } else {
+            SET_WINDOW_POS_FLAGS(0)
+        };
         match self.mode {
             DesktopMode::Raised24H2 => {
                 if self.shell_def_view.is_invalid() || self.progman.is_invalid() {
@@ -152,7 +158,7 @@ impl DesktopHost {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | show_flag,
                     );
                 }
                 // Keep every WorkerW child of Progman strictly below our live wallpaper layer
@@ -191,7 +197,7 @@ impl DesktopHost {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | show_flag,
                     );
                 }
             }
@@ -282,6 +288,19 @@ unsafe extern "system" fn wallpaper_wndproc(h: HWND, m: u32, w: WPARAM, l: LPARA
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+/// Forces Progman/WorkerW to repaint after destroying the wallpaper window so the last
+/// frame never lingers on Win11 24H2+.
+pub unsafe fn refresh_desktop_after_destroy(progman: HWND) {
+    if !progman.is_invalid() && IsWindow(Some(progman)).as_bool() {
+        let _ = RedrawWindow(
+            Some(progman),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
     }
 }
 
@@ -690,7 +709,8 @@ pub unsafe fn attach_desktop_window(alpha: u8) -> Result<DesktopHost, String> {
     let progman = FindWindowW(w!("Progman"), None)
         .map_err(|e| format!("Progman window not found: {e}"))?;
 
-    // Ask Progman to spawn its WorkerW helper (with brief retry loop for Explorer startup timing).
+    // Ask Progman to spawn its WorkerW helper once, then retry detection cleanly
+    // for slower laptops / post-Explorer-restart startup timing (~640ms budget).
     let mut def_view = HWND::default();
     let mut child_worker = HWND::default();
     let mut legacy = LegacyFind {
@@ -699,16 +719,17 @@ pub unsafe fn attach_desktop_window(alpha: u8) -> Result<DesktopHost, String> {
     };
     let mut is_raised = false;
 
-    for attempt in 0..4 {
-        let _ = SendMessageTimeoutW(
-            progman,
-            WM_SPAWN_WORKER,
-            WPARAM(0xD),
-            LPARAM(0x1),
-            SMTO_NORMAL,
-            1000,
-            None,
-        );
+    let _ = SendMessageTimeoutW(
+        progman,
+        WM_SPAWN_WORKER,
+        WPARAM(0xD),
+        LPARAM(0x1),
+        SMTO_NORMAL,
+        1000,
+        None,
+    );
+
+    for attempt in 0..8 {
         let prog_ex = GetWindowLongPtrW(progman, GWL_EXSTYLE) as u32;
         let dv = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).unwrap_or_default();
         let cw = FindWindowExW(Some(progman), None, w!("WorkerW"), None).unwrap_or_default();
@@ -717,7 +738,7 @@ pub unsafe fn attach_desktop_window(alpha: u8) -> Result<DesktopHost, String> {
             is_raised = true;
             def_view = dv;
             child_worker = cw;
-            if !cw.is_invalid() || attempt >= 2 {
+            if !cw.is_invalid() || attempt >= 5 {
                 break;
             }
         } else {
@@ -740,17 +761,19 @@ pub unsafe fn attach_desktop_window(alpha: u8) -> Result<DesktopHost, String> {
                 child_worker = cw;
                 break;
             }
-            let _ = SendMessageTimeoutW(
-                progman,
-                WM_SPAWN_WORKER,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_NORMAL,
-                1000,
-                None,
-            );
+            if attempt == 2 {
+                let _ = SendMessageTimeoutW(
+                    progman,
+                    WM_SPAWN_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL,
+                    1000,
+                    None,
+                );
+            }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(80));
     }
 
     let (mode, parent, shell_dv, target_worker) = if is_raised {

@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{shader_cache_dir, LiveOptions};
 use crate::desktop::{
-    attach_desktop_window, desktop_icons_visible, is_shell_class, BackdropCache,
+    attach_desktop_window, desktop_icons_visible, is_shell_class, refresh_desktop_after_destroy,
+    BackdropCache,
 };
 use crate::pack::{AscStream, Error, EDGE4, RAMP10, RAMP16};
 
@@ -738,38 +739,64 @@ unsafe fn create_d3d_pipeline(
 > {
     let cw = (width as u32 / cols).max(1);
     let ch = (height as u32 / rows).max(1);
-    let swap_desc = DXGI_SWAP_CHAIN_DESC {
-        BufferDesc: DXGI_MODE_DESC {
-            Width: width as u32,
-            Height: height as u32,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            ..Default::default()
-        },
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
-        OutputWindow: hwnd,
-        Windowed: true.into(),
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        Flags: 0,
-    };
+    let attempts = [
+        (D3D_DRIVER_TYPE_HARDWARE, DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, "hw+flip"),
+        (D3D_DRIVER_TYPE_HARDWARE, DXGI_SWAP_EFFECT_DISCARD, 1u32, "hw+discard"),
+        (D3D_DRIVER_TYPE_WARP, DXGI_SWAP_EFFECT_DISCARD, 1u32, "warp+discard"),
+    ];
     let (mut swap, mut device, mut ctx) = (None, None, None);
-    D3D11CreateDeviceAndSwapChain(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        HMODULE::default(),
-        D3D11_CREATE_DEVICE_SINGLETHREADED,
-        None,
-        D3D11_SDK_VERSION,
-        Some(&swap_desc),
-        Some(&mut swap),
-        Some(&mut device),
-        None,
-        Some(&mut ctx),
-    )?;
-    let swap: IDXGISwapChain = swap.ok_or("no swap chain")?;
+    let mut last_err: Option<windows::core::Error> = None;
+    let mut chosen = "";
+    for (driver, effect, count, label) in attempts {
+        let swap_desc = DXGI_SWAP_CHAIN_DESC {
+            BufferDesc: DXGI_MODE_DESC {
+                Width: width as u32,
+                Height: height as u32,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ..Default::default()
+            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: count,
+            OutputWindow: hwnd,
+            Windowed: true.into(),
+            SwapEffect: effect,
+            Flags: 0,
+        };
+        swap = None;
+        device = None;
+        ctx = None;
+        match D3D11CreateDeviceAndSwapChain(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_SINGLETHREADED,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&swap_desc),
+            Some(&mut swap),
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        ) {
+            Ok(()) if swap.is_some() && device.is_some() && ctx.is_some() => {
+                chosen = label;
+                break;
+            }
+            Ok(()) => {}
+            Err(e) => {
+                log_line(&format!("ascii d3d11 attempt {label} failed: {e}"));
+                last_err = Some(e);
+            }
+        }
+    }
+    let swap: IDXGISwapChain = match swap {
+        Some(s) => s,
+        None => return Err(last_err.map(Into::into).unwrap_or_else(|| "no swap chain".into())),
+    };
     let device: ID3D11Device = device.ok_or("no device")?;
     let ctx: ID3D11DeviceContext = ctx.ok_or("no context")?;
+    log_line(&format!("ascii d3d11 pipeline ready: {chosen} {}x{}", width, height));
 
     let back: ID3D11Texture2D = swap.GetBuffer(0)?;
     let mut target = None;
@@ -1055,5 +1082,6 @@ unsafe fn run(
     if IsWindow(Some(host.hwnd)).as_bool() {
         let _ = DestroyWindow(host.hwnd);
     }
+    refresh_desktop_after_destroy(host.progman);
     result
 }

@@ -29,7 +29,8 @@ use crate::config::{
 };
 use crate::pack::{ffmpeg_available, find_ffmpeg, Error, RAMP16};
 use crate::desktop::{
-    attach_desktop_window, desktop_icons_visible, primary_monitor_rect, BackdropCache,
+    attach_desktop_window, desktop_icons_visible, primary_monitor_rect,
+    refresh_desktop_after_destroy, BackdropCache,
 };
 use crate::play::{
     compile_cached, glyph_atlas, is_device_lost, log_line, set_active_path, should_pause,
@@ -965,44 +966,79 @@ unsafe fn create_d3d_device_and_swap(
     height: i32,
     hw_video: bool,
 ) -> Result<(IDXGISwapChain, ID3D11Device, ID3D11DeviceContext, Option<ID3D11RenderTargetView>), Error> {
-    let swap_desc = DXGI_SWAP_CHAIN_DESC {
-        BufferDesc: DXGI_MODE_DESC {
-            Width: width as u32,
-            Height: height as u32,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            ..Default::default()
-        },
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
-        OutputWindow: hwnd,
-        Windowed: true.into(),
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        Flags: 0,
-    };
-    let flags = if hw_video {
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT
+    let video_flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    let sw_flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
+    let attempts: &[(D3D_DRIVER_TYPE, D3D11_CREATE_DEVICE_FLAG, DXGI_SWAP_EFFECT, u32, bool, &str)] = if hw_video {
+        &[
+            (D3D_DRIVER_TYPE_HARDWARE, video_flags, DXGI_SWAP_EFFECT_FLIP_DISCARD, 2, true, "hw_vid+flip"),
+            (D3D_DRIVER_TYPE_HARDWARE, video_flags, DXGI_SWAP_EFFECT_DISCARD, 1, true, "hw_vid+discard"),
+            (D3D_DRIVER_TYPE_HARDWARE, sw_flags, DXGI_SWAP_EFFECT_FLIP_DISCARD, 2, false, "hw+flip"),
+            (D3D_DRIVER_TYPE_HARDWARE, sw_flags, DXGI_SWAP_EFFECT_DISCARD, 1, false, "hw+discard"),
+            (D3D_DRIVER_TYPE_WARP, sw_flags, DXGI_SWAP_EFFECT_DISCARD, 1, false, "warp+discard"),
+        ]
     } else {
-        D3D11_CREATE_DEVICE_SINGLETHREADED
+        &[
+            (D3D_DRIVER_TYPE_HARDWARE, sw_flags, DXGI_SWAP_EFFECT_FLIP_DISCARD, 2, false, "hw+flip"),
+            (D3D_DRIVER_TYPE_HARDWARE, sw_flags, DXGI_SWAP_EFFECT_DISCARD, 1, false, "hw+discard"),
+            (D3D_DRIVER_TYPE_WARP, sw_flags, DXGI_SWAP_EFFECT_DISCARD, 1, false, "warp+discard"),
+        ]
     };
     let (mut swap, mut device, mut ctx) = (None, None, None);
-    D3D11CreateDeviceAndSwapChain(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        HMODULE::default(),
-        flags,
-        None,
-        D3D11_SDK_VERSION,
-        Some(&swap_desc),
-        Some(&mut swap),
-        Some(&mut device),
-        None,
-        Some(&mut ctx),
-    )?;
-    let swap = swap.ok_or("no swap chain")?;
+    let mut last_err: Option<windows::core::Error> = None;
+    let mut used_video = false;
+    let mut chosen = "";
+    for &(driver, flags, effect, count, is_vid, label) in attempts {
+        let swap_desc = DXGI_SWAP_CHAIN_DESC {
+            BufferDesc: DXGI_MODE_DESC {
+                Width: width as u32,
+                Height: height as u32,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ..Default::default()
+            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: count,
+            OutputWindow: hwnd,
+            Windowed: true.into(),
+            SwapEffect: effect,
+            Flags: 0,
+        };
+        swap = None;
+        device = None;
+        ctx = None;
+        match D3D11CreateDeviceAndSwapChain(
+            None,
+            driver,
+            HMODULE::default(),
+            flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&swap_desc),
+            Some(&mut swap),
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        ) {
+            Ok(()) if swap.is_some() && device.is_some() && ctx.is_some() => {
+                used_video = is_vid;
+                chosen = label;
+                break;
+            }
+            Ok(()) => {}
+            Err(e) => {
+                log_line(&format!("direct d3d11 attempt {label} failed: {e}"));
+                last_err = Some(e);
+            }
+        }
+    }
+    let swap = match swap {
+        Some(s) => s,
+        None => return Err(last_err.map(Into::into).unwrap_or_else(|| "no swap chain".into())),
+    };
     let device = device.ok_or("no device")?;
     let ctx = ctx.ok_or("no context")?;
-    if hw_video {
+    log_line(&format!("direct d3d11 ready: {chosen} {}x{}", width, height));
+    if used_video {
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
@@ -1722,6 +1758,7 @@ unsafe fn run_direct(
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = DestroyWindow(hwnd);
         }
+        refresh_desktop_after_destroy(host.progman);
         Ok(())
     })();
 
